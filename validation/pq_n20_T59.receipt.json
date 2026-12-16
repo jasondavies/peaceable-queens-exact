@@ -1,0 +1,46 @@
+{
+  "status": "VERIFIED_ZERO_TRUST",
+  "n": 20,
+  "excluded_target": 59,
+  "proven_upper_bound": 58,
+  "exact_value": 58,
+  "positive_control": {
+    "n": 20,
+    "white_queens": 58,
+    "black_queens": 59,
+    "conflicts": 0,
+    "status": "LOWER_BOUND_VERIFIED"
+  },
+  "archive": "pq_n20_T59.npz",
+  "archive_sha256": "a6d4f8ba592d73cc8e0ed987c0449edf4aa2cc7ce89653f9aa25c29123226ce9",
+  "archive_bytes": 2224217647,
+  "H5": [
+    4,
+    4,
+    4,
+    4,
+    4
+  ],
+  "tiles": [
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2
+  ],
+  "classes_total": 25,
+  "orbits_total": 410322,
+  "orbits_alive": 0,
+  "certs_h5": 106753,
+  "certs_s_pin": 6428,
+  "certs_sd_pin": 8731,
+  "certs_tree": 25360,
+  "dinic_trees": 0,
+  "verify_sec": 179.692,
+  "threads": 16
+}
