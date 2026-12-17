@@ -7,6 +7,7 @@ All validation uses explicit exceptions (never bare `assert`), so `python3 -O` e
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import hashlib
 from itertools import product
@@ -18,7 +19,7 @@ import zipfile
 import numpy as np
 
 SAFE_MEMBER_RE = re.compile(r"^[A-Za-z0-9_]+\.npy$")
-REQUIRED_BASE_MEMBERS = (
+REQUIRED_BASE_MEMBERS_V2 = (
     "meta_json.npy",
     "h5_f32.npy", "h5_dt.npy", "h5_p.npy",
     "s_f32.npy", "s_dt.npy", "s_p.npy",
@@ -27,6 +28,13 @@ REQUIRED_BASE_MEMBERS = (
     "sb_shapes_json.npy", "sb_splits_json.npy",
     "dinic_nodes_json.npy", "dinic_offs.npy", "dinic_streams.npy",
 )
+REQUIRED_BASE_MEMBERS_V3 = REQUIRED_BASE_MEMBERS_V2 + (
+    "h5_q16.npy", "h5_qscale.npy", "h5_qdt.npy", "h5_qp.npy",
+    "s_q16.npy", "s_qscale.npy", "s_qdt.npy", "s_qp.npy",
+    "sds_q16.npy", "sds_qscale.npy", "sds_qdt.npy", "sds_qp.npy",
+    "sdo_q16.npy", "sdo_qscale.npy", "sdo_qdt.npy", "sdo_qp.npy",
+)
+REQUIRED_BASE_MEMBERS = REQUIRED_BASE_MEMBERS_V2
 MAX_N = 64
 
 
@@ -194,8 +202,7 @@ def validate_zip_members(npz_path: str) -> set[str]:
             _require(SAFE_MEMBER_RE.match(name) is not None, f"Unexpected archive member name: {name!r}")
             _require(name not in seen, f"Duplicate archive member: {name!r}")
             seen.add(name)
-    for req in REQUIRED_BASE_MEMBERS:
-        _require(req in seen, f"Missing required archive member: {req}")
+    _require("meta_json.npy" in seen, "Missing required archive member: meta_json.npy")
     return seen
 
 
@@ -230,6 +237,40 @@ def _validate_cert_triple(F_f32: np.ndarray, dt_f64: np.ndarray, p_f64: np.ndarr
     return M
 
 
+def _validate_cert_q16(
+    F_q16: np.ndarray, F_scale: np.ndarray, dt_f64: np.ndarray, p_f64: np.ndarray, n: int, label: str
+) -> int:
+    ndt = 6 * n - 2
+    _require(isinstance(F_q16, np.ndarray) and F_q16.ndim == 3, f"{label}_q16 must be 3D, got {getattr(F_q16, 'shape', None)}")
+    _require(isinstance(F_scale, np.ndarray) and F_scale.ndim == 2, f"{label}_qscale must be 2D, got {getattr(F_scale, 'shape', None)}")
+    _require(isinstance(dt_f64, np.ndarray) and dt_f64.ndim == 2, f"{label}_qdt must be 2D, got {getattr(dt_f64, 'shape', None)}")
+    _require(isinstance(p_f64, np.ndarray) and p_f64.ndim == 1, f"{label}_qp must be 1D, got {getattr(p_f64, 'shape', None)}")
+    _require(F_q16.dtype == np.int16, f"{label}_q16 must be int16, got {F_q16.dtype}")
+    _require(F_scale.dtype == np.float64, f"{label}_qscale must be float64, got {F_scale.dtype}")
+    _require(dt_f64.dtype == np.float64, f"{label}_qdt must be float64, got {dt_f64.dtype}")
+    _require(p_f64.dtype == np.float64, f"{label}_qp must be float64, got {p_f64.dtype}")
+    M = int(p_f64.shape[0])
+    _require(
+        F_q16.shape == (M, n * n, 10),
+        f"{label}_q16 shape mismatch: got {F_q16.shape}, expected {(M, n * n, 10)}",
+    )
+    _require(
+        F_scale.shape == (M, 10),
+        f"{label}_qscale shape mismatch: got {F_scale.shape}, expected {(M, 10)}",
+    )
+    _require(
+        dt_f64.shape == (M, ndt),
+        f"{label}_qdt shape mismatch: got {dt_f64.shape}, expected {(M, ndt)}",
+    )
+    if M > 0:
+        _require(bool(np.all(np.isfinite(F_scale))), f"Non-finite values in {label}_qscale")
+        _require(bool(np.all(F_scale >= 0.0)), f"Negative scale in {label}_qscale")
+        _require(bool(np.all(np.isfinite(p_f64))), f"Non-finite values in {label}_qp")
+        _require(bool(np.all((p_f64 >= 0.0) & (p_f64 <= 1.0))), f"Out-of-range p in {label}_qp")
+        _require(bool(np.all(np.isfinite(dt_f64))), f"Non-finite values in {label}_qdt")
+    return M
+
+
 def verify_archive(
     npz_path: str,
     verify_so: str,
@@ -260,10 +301,14 @@ def verify_archive(
 
     with np.load(npz_path, allow_pickle=False) as z:
         meta = json.loads(str(z["meta_json"]))
+        fmt_ver = meta.get("format_version") if isinstance(meta, dict) else None
         _require(
-            isinstance(meta, dict) and meta.get("format_version") == 2 and meta.get("complete") is True,
+            isinstance(meta, dict) and fmt_ver in (2, 3) and meta.get("complete") is True,
             f"Incomplete or unsupported archive metadata: {meta}",
         )
+        req_members = REQUIRED_BASE_MEMBERS_V2 if fmt_ver == 2 else REQUIRED_BASE_MEMBERS_V3
+        for req in req_members:
+            _require(req in members, f"Missing required archive member for format_version={fmt_ver}: {req}")
 
         n = int(meta["n"])
         target = int(meta["target"])
@@ -278,7 +323,7 @@ def verify_archive(
         _require(tiles == tiles[::-1] and all(1 <= w <= 3 for w in tiles), f"Invalid tiles={tiles} for n={n}")
         thr_audit = float(target) - 1e-6
 
-        print(f"=== Pure-CPU Zero-Trust Verifier: {os.path.basename(npz_path)} ===", flush=True)
+        print(f"=== Pure-CPU Zero-Trust Verifier (v{fmt_ver}): {os.path.basename(npz_path)} ===", flush=True)
         print(f"  Claim   : Peaceable Queens a({n}) <= {target - 1} (excluding T={target})", flush=True)
         print(f"  SHA-256 : {digest}" + (" (MATCHED EXPECTED)" if expected is not None else ""), flush=True)
         print(f"  Layout  : H5={H5}, tiles={tiles}, threads={threads}", flush=True)
@@ -294,16 +339,41 @@ def verify_archive(
             ctypes.c_int,
         ]
         vlib.pq_audit_batch_mt.restype = ctypes.c_int
+        vlib.pq_audit_batch_f32_mt.argtypes = [
+            ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+            ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+            ctypes.c_int,
+        ]
+        vlib.pq_audit_batch_f32_mt.restype = ctypes.c_int
+        vlib.pq_audit_batch_i16_mt.argtypes = [
+            ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+            ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int16), ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+            ctypes.c_int,
+        ]
+        vlib.pq_audit_batch_i16_mt.restype = ctypes.c_int
         vlib.pq_sweep_orbits_mt.argtypes = [
             ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_uint8),
             ctypes.c_int, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
             ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_double, ctypes.c_int,
         ]
         vlib.pq_sweep_orbits_mt.restype = ctypes.c_int64
+        vlib.pq_sweep_signed_mt.argtypes = [
+            ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_int, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+            ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.c_double, ctypes.c_int,
+        ]
+        vlib.pq_sweep_signed_mt.restype = ctypes.c_int64
 
         tw_c = (ctypes.c_int * len(tiles))(*tiles)
 
-        def cpp_audit_arrays(Hr, Hc, F_f32, dt_f64, p_f64, pin_s=0, pin_d=0, label="cert"):
+        def cpp_audit_f32_arrays(Hr, Hc, F_f32, dt_f64, p_f64, pin_s=0, pin_d=0, label="cert"):
             M = _validate_cert_triple(F_f32, dt_f64, p_f64, n, label)
             K = len(Hr) + len(Hc)
             if M == 0:
@@ -319,15 +389,15 @@ def verify_archive(
                 mc = s1 - s0
                 F_chunk = F_f32[s0:s1]
                 _require(bool(np.all(np.isfinite(F_chunk))), f"Non-finite values in {label}_f32[{s0}:{s1}]")
-                F_all = np.ascontiguousarray(F_chunk.reshape(mc, n * n * 10), dtype=np.float64)
+                F_all = np.ascontiguousarray(F_chunk.reshape(mc, n * n * 10), dtype=np.float32)
                 dt_all = np.ascontiguousarray(dt_f64[s0:s1], dtype=np.float64)
                 p_all = np.ascontiguousarray(p_f64[s0:s1], dtype=np.float64)
                 bc_c = np.empty(mc, dtype=np.float64)
                 lv_c = np.empty((mc, K), dtype=np.float64)
                 qm_c = np.empty((mc, K, K), dtype=np.float64)
-                rc = vlib.pq_audit_batch_mt(
+                rc = vlib.pq_audit_batch_f32_mt(
                     mc, n, len(Hr), Hr_c, len(Hc), Hc_c, len(tiles), tw_c, pin_s, pin_d,
-                    F_all.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    F_all.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
                     dt_all.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                     p_all.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                     bc_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
@@ -335,24 +405,86 @@ def verify_archive(
                     qm_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
                     threads,
                 )
-                _require(rc == 0, f"C++ pq_audit_batch_mt failed rc={rc} on {label} ({Hr}x{Hc}, pin=({pin_s},{pin_d}))")
+                _require(rc == 0, f"C++ pq_audit_batch_f32_mt failed rc={rc} on {label} ({Hr}x{Hc}, pin=({pin_s},{pin_d}))")
                 bc_a[s0:s1] = bc_c
                 lv_a[s0:s1] = lv_c
                 qm_a[s0:s1] = qm_c
             return bc_a, lv_a, qm_a
 
+        def cpp_audit_q16_arrays(Hr, Hc, F_q16, F_scale, dt_f64, p_f64, pin_s=0, pin_d=0, label="cert"):
+            M = _validate_cert_q16(F_q16, F_scale, dt_f64, p_f64, n, label)
+            K = len(Hr) + len(Hc)
+            if M == 0:
+                return np.zeros((0,), np.float64), np.zeros((0, K), np.float64), np.zeros((0, K, K), np.float64)
+            bc_a = np.empty(M, dtype=np.float64)
+            lv_a = np.empty((M, K), dtype=np.float64)
+            qm_a = np.empty((M, K, K), dtype=np.float64)
+            Hr_c = (ctypes.c_int * len(Hr))(*Hr)
+            Hc_c = (ctypes.c_int * len(Hc))(*Hc)
+            CHUNK = 8192
+            for s0 in range(0, M, CHUNK):
+                s1 = min(M, s0 + CHUNK)
+                mc = s1 - s0
+                Fq_all = np.ascontiguousarray(F_q16[s0:s1].reshape(mc, n * n * 10), dtype=np.int16)
+                Fs_all = np.ascontiguousarray(F_scale[s0:s1], dtype=np.float64)
+                dt_all = np.ascontiguousarray(dt_f64[s0:s1], dtype=np.float64)
+                p_all = np.ascontiguousarray(p_f64[s0:s1], dtype=np.float64)
+                bc_c = np.empty(mc, dtype=np.float64)
+                lv_c = np.empty((mc, K), dtype=np.float64)
+                qm_c = np.empty((mc, K, K), dtype=np.float64)
+                rc = vlib.pq_audit_batch_i16_mt(
+                    mc, n, len(Hr), Hr_c, len(Hc), Hc_c, len(tiles), tw_c, pin_s, pin_d,
+                    Fq_all.ctypes.data_as(ctypes.POINTER(ctypes.c_int16)),
+                    Fs_all.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    dt_all.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    p_all.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    bc_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    lv_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    qm_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    threads,
+                )
+                _require(rc == 0, f"C++ pq_audit_batch_i16_mt failed rc={rc} on {label} ({Hr}x{Hc}, pin=({pin_s},{pin_d}))")
+                bc_a[s0:s1] = bc_c
+                lv_a[s0:s1] = lv_c
+                qm_a[s0:s1] = qm_c
+            return bc_a, lv_a, qm_a
+
+        def cpp_audit_pool(prefix: str, Hr, Hc, pin_s=0, pin_d=0, audit_if_nonempty: bool = True):
+            """Validate (and optionally C++-audit) a cert pool in v2 (f32) or v3 (q16 + f32 fallback)."""
+            K = len(Hr) + len(Hc)
+            f32, dt64, p64 = z[f"{prefix}_f32"], z[f"{prefix}_dt"], z[f"{prefix}_p"]
+            nf = _validate_cert_triple(f32, dt64, p64, n, prefix)
+            nq = 0
+            q16 = qsc = qdt = qp = None
+            if fmt_ver == 3:
+                q16, qsc, qdt, qp = z[f"{prefix}_q16"], z[f"{prefix}_qscale"], z[f"{prefix}_qdt"], z[f"{prefix}_qp"]
+                nq = _validate_cert_q16(q16, qsc, qdt, qp, n, prefix)
+            total_m = nf + nq
+            if total_m == 0 or not audit_if_nonempty:
+                return total_m, np.zeros((0,), np.float64), np.zeros((0, K), np.float64), np.zeros((0, K, K), np.float64)
+            parts_bc, parts_lv, parts_qm = [], [], []
+            if nq > 0:
+                b, l, q = cpp_audit_q16_arrays(Hr, Hc, q16, qsc, qdt, qp, pin_s, pin_d, label=prefix)
+                parts_bc.append(b); parts_lv.append(l); parts_qm.append(q)
+            if nf > 0:
+                b, l, q = cpp_audit_f32_arrays(Hr, Hc, f32, dt64, p64, pin_s, pin_d, label=prefix)
+                parts_bc.append(b); parts_lv.append(l); parts_qm.append(q)
+            if len(parts_bc) == 1:
+                return total_m, parts_bc[0], parts_lv[0], parts_qm[0]
+            return (
+                total_m,
+                np.ascontiguousarray(np.concatenate(parts_bc, axis=0)),
+                np.ascontiguousarray(np.concatenate(parts_lv, axis=0)),
+                np.ascontiguousarray(np.concatenate(parts_qm, axis=0)),
+            )
+
         # 1. Independently enumerate ALL non-trivial H_root orbits and sweep base certs:
         t1 = time.perf_counter()
         classes, S5, pops5 = enum_h5_orbits(n, target, H5)
         al = np.ones(len(S5), dtype=np.uint8)
-        h5_f32 = z["h5_f32"]
-        h5_dt = z["h5_dt"]
-        h5_p = z["h5_p"]
-        n_h5 = _validate_cert_triple(h5_f32, h5_dt, h5_p, n, "h5")
+        n_h5, bc_h5, lv_h5, qm_h5 = cpp_audit_pool("h5", H5, H5, 0, 0, audit_if_nonempty=True)
         killed_h5 = 0
         if n_h5 > 0:
-            bc_h5, lv_h5, qm_h5 = cpp_audit_arrays(H5, H5, h5_f32, h5_dt, h5_p, 0, 0, label="h5")
-            del h5_f32, h5_dt, h5_p
             perms_c = np.ascontiguousarray(np.array(G_ALL_R, dtype=np.int32))
             S5_c = np.ascontiguousarray(S5, dtype=np.float64)
             killed_h5 = int(vlib.pq_sweep_orbits_mt(
@@ -365,8 +497,7 @@ def verify_archive(
                 len(G_ALL_R), perms_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
                 thr_audit, threads,
             ))
-        else:
-            del h5_f32, h5_dt, h5_p
+            del bc_h5, lv_h5, qm_h5
         print(
             f"  [1/3] Enumerated {len(classes)} classes ({len(S5):,d} orbits), audited {n_h5:,d} H5 certs "
             f"-> swept {killed_h5:,d}, {int(al.sum()):,d} remaining ({time.perf_counter()-t1:.2f}s)",
@@ -378,58 +509,54 @@ def verify_archive(
 
         def cpu_check_signed_pool(S_rem, bc_a, lv_a, qm_a, perm_sgn_list):
             M = len(S_rem)
-            if M == 0 or len(bc_a) == 0:
+            if M == 0 or len(bc_a) == 0 or len(perm_sgn_list) == 0:
                 return np.zeros(M, dtype=bool)
             K_dim = S_rem.shape[1]
-            out_ok = np.zeros(M, dtype=bool)
-            qm_flat = np.ascontiguousarray(qm_a.reshape(len(bc_a), K_dim * K_dim))
-            for c0 in range(0, len(bc_a), 512):
-                c1 = min(len(bc_a), c0 + 512)
-                bc_c = bc_a[c0:c1, None]
-                lv_c = lv_a[c0:c1]
-                qf_c = qm_flat[c0:c1]
-                rem_u = np.flatnonzero(~out_ok)
-                if len(rem_u) == 0:
-                    break
-                S_u = S_rem[rem_u]
-                best = np.full(len(rem_u), 1e9, dtype=np.float64)
-                for p, sgn in perm_sgn_list:
-                    sp = S_u[:, list(p)]
-                    s_out = (sp[:, :, None] * sp[:, None, :]).reshape(len(rem_u), K_dim * K_dim)
-                    q_val = qf_c @ s_out.T
-                    l_val = float(sgn) * (lv_c @ sp.T)
-                    best = np.minimum(best, np.min(bc_c + q_val + l_val, axis=0))
-                out_ok[rem_u[best < thr_audit]] = True
-            return out_ok
+            S_c = np.ascontiguousarray(S_rem, dtype=np.float64)
+            al_c = np.ones(M, dtype=np.uint8)
+            bc_c = np.ascontiguousarray(bc_a, dtype=np.float64)
+            lv_c = np.ascontiguousarray(lv_a, dtype=np.float64)
+            qm_c = np.ascontiguousarray(qm_a, dtype=np.float64)
+            perms_c = np.ascontiguousarray(np.array([p for p, _ in perm_sgn_list], dtype=np.int32))
+            signs_c = np.ascontiguousarray(np.array([1 if sgn > 0 else -1 for _, sgn in perm_sgn_list], dtype=np.int32))
+            rc_k = int(vlib.pq_sweep_signed_mt(
+                M, K_dim,
+                S_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                al_c.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                len(bc_c),
+                bc_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                lv_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                qm_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                len(perm_sgn_list),
+                perms_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                signs_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                thr_audit, threads,
+            ))
+            _require(rc_k >= 0, f"C++ pq_sweep_signed_mt failed rc={rc_k}")
+            return al_c == 0
 
-        s_f32, s_dt, s_p = z["s_f32"], z["s_dt"], z["s_p"]
-        n_s = _validate_cert_triple(s_f32, s_dt, s_p, n, "s")
         rem_b = np.flatnonzero(al)
+        n_s, bc_s, lv_s, qm_s = cpp_audit_pool("s", H5, H5, +1, 0, audit_if_nonempty=(len(rem_b) > 0))
         if len(rem_b) > 0 and n_s > 0:
-            bc_s, lv_s, qm_s = cpp_audit_arrays(H5, H5, s_f32, s_dt, s_p, +1, 0, label="s")
             S_rem = S5[rem_b]
             ok_sp = cpu_check_signed_pool(S_rem, bc_s, lv_s, qm_s, [(p, +1.0) for p in G_S_R])
             ok_sm = cpu_check_signed_pool(S_rem, bc_s, lv_s, qm_s, [(p, -1.0) for p in G_S_R])
             ok_dp = cpu_check_signed_pool(S_rem, bc_s, lv_s, qm_s, [(p, +1.0) for p in G_SWAP_R])
             ok_dm = cpu_check_signed_pool(S_rem, bc_s, lv_s, qm_s, [(p, -1.0) for p in G_SWAP_R])
             al[rem_b[(ok_sp & ok_sm) | (ok_dp & ok_dm)]] = 0
-        del s_f32, s_dt, s_p
+        del bc_s, lv_s, qm_s
 
-        sds_f32, sds_dt, sds_p = z["sds_f32"], z["sds_dt"], z["sds_p"]
-        sdo_f32, sdo_dt, sdo_p = z["sdo_f32"], z["sdo_dt"], z["sdo_p"]
-        n_sds = _validate_cert_triple(sds_f32, sds_dt, sds_p, n, "sds")
-        n_sdo = _validate_cert_triple(sdo_f32, sdo_dt, sdo_p, n, "sdo")
         rem_b2 = np.flatnonzero(al)
+        n_sds, bc_ss, lv_ss, qm_ss = cpp_audit_pool("sds", H5, H5, +1, +1, audit_if_nonempty=(len(rem_b2) > 0))
+        n_sdo, bc_so, lv_so, qm_so = cpp_audit_pool("sdo", H5, H5, +1, -1, audit_if_nonempty=(len(rem_b2) > 0 and n_sds > 0))
         if len(rem_b2) > 0 and n_sds > 0 and n_sdo > 0:
-            bc_ss, lv_ss, qm_ss = cpp_audit_arrays(H5, H5, sds_f32, sds_dt, sds_p, +1, +1, label="sds")
-            bc_so, lv_so, qm_so = cpp_audit_arrays(H5, H5, sdo_f32, sdo_dt, sdo_p, +1, -1, label="sdo")
             S_rem2 = S5[rem_b2]
             ok_pp = cpu_check_signed_pool(S_rem2, bc_ss, lv_ss, qm_ss, [(p, +1.0) for p in G_ALL_R])
             ok_mm = cpu_check_signed_pool(S_rem2, bc_ss, lv_ss, qm_ss, [(p, -1.0) for p in G_ALL_R])
             ok_pm = cpu_check_signed_pool(S_rem2, bc_so, lv_so, qm_so, [(p, +1.0) for p in G_S_R] + [(p, -1.0) for p in G_SWAP_R])
             ok_mp = cpu_check_signed_pool(S_rem2, bc_so, lv_so, qm_so, [(p, -1.0) for p in G_S_R] + [(p, +1.0) for p in G_SWAP_R])
             al[rem_b2[ok_pp & ok_mm & ok_pm & ok_mp]] = 0
-        del sds_f32, sds_dt, sds_p, sdo_f32, sdo_dt, sdo_p
+        del bc_ss, lv_ss, qm_ss, bc_so, lv_so, qm_so
         print(f"  [2/3] Audited {n_s + n_sds + n_sdo:,d} pinned diagonal certs -> {int(al.sum()):,d} remaining ({time.perf_counter()-t2:.2f}s)", flush=True)
 
         # 3. Audit Stage-B1 tree certs + Dinic exact-flow trees + exact partition DAG:
@@ -451,14 +578,12 @@ def verify_archive(
                 Hr_s = _validate_partition(hr_l, n, f"sb_{si_int}.Hr")
                 Hc_s = _validate_partition(hc_l, n, f"sb_{si_int}.Hc")
                 _require((Hr_s, Hc_s) not in sb_arr, f"Duplicate shape {(Hr_s, Hc_s)} in sb_shapes_json")
-                for suf in ("f32", "dt", "p"):
+                req_sufs = ("f32", "dt", "p") if fmt_ver == 2 else ("f32", "dt", "p", "q16", "qscale", "qdt", "qp")
+                for suf in req_sufs:
                     _require(f"sb_{si_int}_{suf}.npy" in members, f"Missing sb_{si_int}_{suf}.npy")
-                bca, lva, qma = cpp_audit_arrays(
-                    Hr_s, Hc_s, z[f"sb_{si_int}_f32"], z[f"sb_{si_int}_dt"], z[f"sb_{si_int}_p"],
-                    0, 0, label=f"sb_{si_int}",
-                )
+                m_sh, bca, lva, qma = cpp_audit_pool(f"sb_{si_int}", Hr_s, Hc_s, 0, 0, audit_if_nonempty=True)
                 sb_arr[(Hr_s, Hc_s)] = (bca, lva, qma, shape_sym_perms(Hr_s, Hc_s))
-                n_tree_c += len(bca)
+                n_tree_c += m_sh
 
             splits_ser = json.loads(str(z["sb_splits_json"]))
             _require(isinstance(splits_ser, list), "sb_splits_json must be a list")
@@ -490,6 +615,7 @@ def verify_archive(
                 _require(streams.ndim == 1 and streams.dtype == np.int32, "dinic_streams must be 1D int32")
                 _require(int(offs[0]) == 0 and bool(np.all(offs[1:] >= offs[:-1])) and int(offs[-1]) <= len(streams),
                          "dinic_offs out of range or non-monotonic")
+                dinic_items = []
                 for di, entry in enumerate(dinic_nodes_ser):
                     _require(isinstance(entry, list) and len(entry) == 4, f"Invalid dinic node entry: {entry!r}")
                     hr_l, hc_l, pr_l, pc_l = entry
@@ -500,6 +626,11 @@ def verify_archive(
                     _require(len(pr_d) == len(Hr_d) and len(pc_d) == len(Hc_d), f"dinic[{di}] pop/block len mismatch")
                     nd = (Hr_d, Hc_d, pr_d, pc_d)
                     st_c = np.ascontiguousarray(streams[int(offs[di]):int(offs[di + 1])], dtype=np.int32)
+                    dinic_items.append((nd, st_c))
+
+                def _ver_one_dinic(item):
+                    nd, st_c = item
+                    Hr_d, Hc_d, pr_d, pc_d = nd
                     Hr_c = (ctypes.c_int * len(Hr_d))(*Hr_d)
                     pr_c = (ctypes.c_int * len(pr_d))(*pr_d)
                     Hc_c = (ctypes.c_int * len(Hc_d))(*Hc_d)
@@ -509,9 +640,79 @@ def verify_archive(
                         n, target, len(Hr_d), Hr_c, pr_c, len(Hc_d), Hc_c, pc_c,
                         st_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)), len(st_c), vstats,
                     )
+                    return nd, int(vrc)
+
+                if threads > 1 and len(dinic_items) > 1:
+                    with ThreadPoolExecutor(max_workers=min(threads, len(dinic_items))) as pool:
+                        dinic_res = list(pool.map(_ver_one_dinic, dinic_items))
+                else:
+                    dinic_res = [_ver_one_dinic(it) for it in dinic_items]
+                for nd, vrc in dinic_res:
                     _require(vrc == 0, f"Dinic verify failed rc={vrc} on {nd}")
                     sb_dinic_ok.add(nd)
                     n_din += 1
+
+            # Pre-sweep all reachable tree nodes per shape in C++ (exact FP64-confirmed SIMD sweeper):
+            cand_by_sh: dict[tuple, list[tuple]] = {}
+            seen_pre: set[tuple] = set()
+            stk_pre: list[tuple] = []
+            for oi in rem_tr:
+                pop_k = tuple(int(x) for x in pops5[oi])
+                cn0 = canon_node(H5, H5, pop_k[:k_root], pop_k[k_root:])
+                if cn0 not in seen_pre:
+                    seen_pre.add(cn0)
+                    stk_pre.append(cn0)
+            while stk_pre:
+                cn = stk_pre.pop()
+                if cn in sb_dinic_ok:
+                    continue
+                Hr_s, Hc_s, pr, pc = cn
+                if (Hr_s, Hc_s) in sb_arr and len(sb_arr[(Hr_s, Hc_s)][0]) > 0:
+                    cand_by_sh.setdefault((Hr_s, Hc_s), []).append(cn)
+                if cn in sb_splits:
+                    axis, idx, w1, w2 = sb_splits[cn]
+                    if axis == 0 and 0 <= idx < len(Hr_s) and w1 > 0 and w2 > 0 and w1 + w2 == Hr_s[idx]:
+                        u = pr[idx]
+                        Hr_n = Hr_s[:idx] + (w1, w2) + Hr_s[idx + 1:]
+                        for u1 in range(max(0, u - w2), min(w1, u) + 1):
+                            cch = canon_node(Hr_n, Hc_s, pr[:idx] + (u1, u - u1) + pr[idx + 1:], pc)
+                            if cch not in seen_pre:
+                                seen_pre.add(cch)
+                                stk_pre.append(cch)
+                    elif axis == 1 and 0 <= idx < len(Hc_s) and w1 > 0 and w2 > 0 and w1 + w2 == Hc_s[idx]:
+                        u = pc[idx]
+                        Hc_n = Hc_s[:idx] + (w1, w2) + Hc_s[idx + 1:]
+                        for u1 in range(max(0, u - w2), min(w1, u) + 1):
+                            cch = canon_node(Hr_s, Hc_n, pr, pc[:idx] + (u1, u - u1) + pc[idx + 1:])
+                            if cch not in seen_pre:
+                                seen_pre.add(cch)
+                                stk_pre.append(cch)
+
+            sb_cert_ok: set[tuple] = set()
+            for (Hr_s, Hc_s), nodes_sh in cand_by_sh.items():
+                bcs, lvs, qms, syms = sb_arr[(Hr_s, Hc_s)]
+                K_sh = len(Hr_s) + len(Hc_s)
+                S_sh = np.ascontiguousarray(
+                    np.stack([pops_to_spin(Hr_s, Hc_s, pr, pc) for _, _, pr, pc in nodes_sh], axis=0),
+                    dtype=np.float64,
+                )
+                al_sh = np.ones(len(nodes_sh), dtype=np.uint8)
+                perms_c = np.ascontiguousarray(np.array(syms, dtype=np.int32))
+                rc_k = int(vlib.pq_sweep_orbits_mt(
+                    len(nodes_sh), K_sh,
+                    S_sh.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    al_sh.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                    len(bcs),
+                    bcs.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    lvs.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    qms.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+                    len(syms), perms_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                    thr_audit, threads,
+                ))
+                _require(rc_k >= 0, f"C++ pq_sweep_orbits_mt failed rc={rc_k} on Stage-B1 shape {(Hr_s, Hc_s)}")
+                for ni, nd_sh in enumerate(nodes_sh):
+                    if al_sh[ni] == 0:
+                        sb_cert_ok.add(nd_sh)
 
             ver_memo: set[tuple] = set()
             in_stk: set[tuple] = set()
@@ -521,19 +722,10 @@ def verify_archive(
                 if cn in ver_memo:
                     return
                 _require(cn not in in_stk, f"Cycle detected in partition DAG at {cn}")
-                if cn in sb_dinic_ok:
+                if cn in sb_dinic_ok or cn in sb_cert_ok:
                     ver_memo.add(cn)
                     return
                 Hr_s, Hc_s, pr, pc = cn
-                if (Hr_s, Hc_s) in sb_arr:
-                    bcs, lvs, qms, syms = sb_arr[(Hr_s, Hc_s)]
-                    if len(bcs) > 0:
-                        sp = pops_to_spin(Hr_s, Hc_s, pr, pc)
-                        for p in syms:
-                            spg = sp[list(p)]
-                            if float(np.min(bcs + np.einsum("i,cij,j->c", spg, qms, spg) - np.abs(lvs @ spg))) < thr_audit:
-                                ver_memo.add(cn)
-                                return
                 _require(cn in sb_splits, f"Uncovered node in Stage-B1 partition DAG: {cn}")
                 in_stk.add(cn)
                 axis, idx, w1, w2 = sb_splits[cn]

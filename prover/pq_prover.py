@@ -597,6 +597,11 @@ class GeneralProverGPU:
         if pin_d != 0: v_pin_np[2 * n + nd + (n - 1)] = float(pin_d)
 
         D_full, D_scales = self._build_aniso_d_full(kr, kc)
+        n_dir = D_full.shape[1]
+        if n_dir > 0:
+            C_reg_np = (D_full * (D_scales * D_scales * (0.60 / float(n_dir)))[None, :]) @ D_full.T
+        else:
+            C_reg_np = np.zeros((K, K), dtype=np.float64)
         S_mat = np.zeros((nd, ncell), dtype=np.float64); D_mat = np.zeros((nd, ncell), dtype=np.float64)
         S_mat[self.ss_np, np.arange(ncell)] = 0.5; D_mat[self.dd_np, np.arange(ncell)] = 0.5
         iR = torch.tensor(self.ir_np, device=dev, dtype=torch.long)
@@ -627,6 +632,7 @@ class GeneralProverGPU:
             Ep_np=Ep_np, Ep=torch.tensor(Ep_np, device=dev, dtype=dtype),
             v_pin=torch.tensor(v_pin_np, device=dev, dtype=dtype),
             D_full=D_full, D_scales=D_scales,
+            C_reg=torch.tensor(C_reg_np, device=dev, dtype=dtype),
             N_rc=N_rc_t, N_rc_T=N_rc_t.T.contiguous(), N_E=N_E_t, N_E_T=N_E_t.T.contiguous(),
             M10=M10_t, M10_T=M10_t.T.contiguous(), W16=W16_t, B16=B16_t,
             WB_diff=(W16_t - B16_t).contiguous(),
@@ -947,15 +953,296 @@ class GeneralProverGPU:
 
         return z_out_all.cpu().numpy()
 
-    def audit_batch_gpu_fp64(self, Hr, Hc, z_np: np.ndarray, dt_bump: float = 0.0004, pin_s: int = 0, pin_d: int = 0):
+    def _fg_cluster(
+        self, env, z, S_ref: torch.Tensor, dS_cl: torch.Tensor, M_cl: torch.Tensor,
+        beta: float, tau: float, mu: float, use_tiled: bool, need_grad: bool, R_reg: float = 0.0,
+    ):
+        """Exact centroid-shifted convex smooth-max objective & zero-autograd analytic gradient over clusters!
+        Shifting the quadratic expansion to cluster centroid S_ref [B, K] (with dS_cl = S_cl - S_ref [B, C_cl, K])
+        eliminates FP32 catastrophic cancellation (at C_cl=1 it reduces identically to _fg with zero cancellation!).
+        Solves ONLY (1 + K) RHS columns regardless of C_cl.
+        """
+        B = z.shape[0]; n = self.n; nd = self.nd; ndt = self.ndt; nF = self.ncell * 10
+        K = env["K"]; m_rc = env["m_rc"]
+        F, dt, p, a0, Mtt = self._build_a0_M(env, z)
+        s_kt = env["s_keep_t"]; d_kt = env["d_keep_t"]
+        d_D = dt[:, 2 * n + nd:] if not env["has_pin"] else dt.index_select(1, d_kt)
+        d_ok = d_D.min(dim=1).values > 1e-10
+        inv_d = 1.0 / d_D.clamp(min=1e-12)
+        N_rc = env["N_rc"]; N_rc_T = env["N_rc_T"]; Ep = env["Ep"]
+        q_rr = torch.matmul(torch.matmul(N_rc_T, Mtt[:, :2 * n, :2 * n]), N_rc)
+        if not env["has_pin"]:
+            q_rs = torch.matmul(N_rc_T, Mtt[:, :2 * n, 2 * n:2 * n + nd])
+            q_rd = torch.matmul(N_rc_T, Mtt[:, :2 * n, 2 * n + nd:])
+            q_sd = Mtt[:, 2 * n:2 * n + nd, 2 * n + nd:]
+            d_S = dt[:, 2 * n:2 * n + nd]
+        else:
+            q_rs = torch.matmul(N_rc_T, Mtt[:, :2 * n, :].index_select(2, s_kt))
+            q_rd = torch.matmul(N_rc_T, Mtt[:, :2 * n, :].index_select(2, d_kt))
+            q_sd = Mtt.index_select(1, s_kt).index_select(2, d_kt)
+            d_S = dt.index_select(1, s_kt)
+        A_blk = torch.cat([torch.cat([q_rr, q_rs], dim=2), torch.cat([q_rs.transpose(-1, -2), torch.diag_embed(d_S)], dim=2)], dim=1)
+        B_blk = torch.cat([q_rd, q_sd], dim=1)
+        W = inv_d.unsqueeze(2) * B_blk.transpose(-1, -2)
+        L_s, info = torch.linalg.cholesky_ex(A_blk - torch.bmm(B_blk, W))
+        valid = d_ok & (info == 0)
+        L_safe = torch.where(valid.view(B, 1, 1), L_s, env["eye_m1"])
+
+        u0_sm, g_F_u0, g_p = self._u0_and_grad(env, F, p, tau, use_tiled, need_grad)
+
+        # Shift origin to P_ref = Ep @ S_ref + v_pin so a_ref = a0 - M @ P_ref is O(1) (zero FP32 cancellation!):
+        P_ref = torch.matmul(S_ref, Ep.T)
+        if env["has_pin"]:
+            P_ref = P_ref + env["v_pin"].unsqueeze(0)
+        MP_ref = torch.bmm(Mtt, P_ref.unsqueeze(2)).squeeze(2)  # [B, ndt]
+        a_ref = a0 - MP_ref
+        c_ref = 2.0 * (a0 * P_ref).sum(dim=1) - (P_ref * MP_ref).sum(dim=1)
+
+        MEp = torch.matmul(Mtt, Ep)  # [B, ndt, K]
+        R_rhs = torch.cat([a_ref.unsqueeze(2), MEp], dim=2)  # [B, ndt, 1 + K]
+        if not env["has_pin"]:
+            B1 = torch.cat([torch.matmul(N_rc_T, R_rhs[:, :2 * n, :]), R_rhs[:, 2 * n:2 * n + nd, :]], dim=1)
+            B2 = R_rhs[:, 2 * n + nd:, :]
+        else:
+            B1 = torch.cat([torch.matmul(N_rc_T, R_rhs[:, :2 * n, :]), R_rhs.index_select(1, s_kt)], dim=1)
+            B2 = R_rhs.index_select(1, d_kt)
+        inv_d_B2 = inv_d.unsqueeze(2) * B2
+        Y1 = torch.cholesky_solve(B1 - torch.bmm(B_blk, inv_d_B2), L_safe)
+        Y2 = inv_d_B2 - torch.bmm(W, Y1)
+
+        quad_a = (B1[:, :, 0] * Y1[:, :, 0]).sum(dim=1) + (B2[:, :, 0] * Y2[:, :, 0]).sum(dim=1)
+        cross = (B1[:, :, 1:] * Y1[:, :, 0:1]).sum(dim=1) + (B2[:, :, 1:] * Y2[:, :, 0:1]).sum(dim=1)
+        q_term = torch.bmm(B1[:, :, 1:].transpose(-1, -2), Y1[:, :, 1:]) + torch.bmm(B2[:, :, 1:].transpose(-1, -2), Y2[:, :, 1:])
+        bc_ref = u0_sm + dt.sum(dim=1) + c_ref + quad_a
+        lv_ref = 2.0 * torch.matmul(a_ref, Ep) - 2.0 * cross
+        qm = q_term - torch.matmul(Ep.T, MEp)
+        qm = 0.5 * (qm + qm.transpose(-1, -2))
+
+        # Evaluate exact upper bound U_cl[b, j] = bc_ref[b] + lv_ref[b]^T dS + dS^T qm[b] dS:
+        QS = torch.bmm(dS_cl, qm)
+        U_cl = bc_ref.unsqueeze(1) + (QS * dS_cl).sum(dim=2) + (dS_cl * lv_ref.unsqueeze(1)).sum(dim=2)
+
+        # Convex smooth-max over active cluster members:
+        U_masked = torch.where(M_cl > 0.5, U_cl, torch.full_like(U_cl, -1e20))
+        U_max = U_masked.max(dim=1, keepdim=True).values
+        ex = torch.exp((U_masked - U_max) * float(beta)) * M_cl
+        se = ex.sum(dim=1, keepdim=True).clamp(min=1e-30)
+        n_act = M_cl.sum(dim=1).clamp(min=1.0)
+        lse = U_max.squeeze(1) + (1.0 / float(beta)) * (torch.log(se.squeeze(1)) - torch.log(n_act))
+
+        S_inv = torch.cholesky_inverse(L_safe)
+        W_T = W.transpose(-1, -2); X = torch.bmm(S_inv, W_T)
+        tr_inv = torch.diagonal(S_inv, dim1=-2, dim2=-1).sum(dim=1) + inv_d.sum(dim=1) + (W_T * X).sum(dim=(1, 2))
+        reg_val = (R_reg * R_reg) * (qm * env["C_reg"].unsqueeze(0)).sum(dim=(1, 2)) if R_reg > 0.0 else z.new_zeros((B,))
+        val = lse + reg_val + mu * tr_inv
+        valid = valid & torch.isfinite(val) & (tr_inv < 1e9)
+        val = torch.where(valid, val, torch.full_like(val, 1e25))
+        if not need_grad:
+            return val, None, valid, U_cl
+
+        # Exact analytic gradient centered at S_ref (zero cancellation!):
+        w = ex / se  # [B, C_cl]
+        ds_bar = torch.bmm(w.unsqueeze(1), dS_cl).squeeze(1)  # [B, K]
+        dSigma = torch.bmm((dS_cl * w.unsqueeze(2)).transpose(1, 2), dS_cl)  # [B, K, K]
+        if R_reg > 0.0:
+            dSigma = dSigma + (R_reg * R_reg) * env["C_reg"].unsqueeze(0)
+
+        if not env["has_pin"]:
+            Y_full = torch.cat([torch.matmul(N_rc, Y1[:, :m_rc, :]), Y1[:, m_rc:, :], Y2], dim=1)
+        else:
+            Y_full = z.new_zeros((B, ndt, 1 + K))
+            Y_full[:, :2 * n, :] = torch.matmul(N_rc, Y1[:, :m_rc, :])
+            Y_full.index_copy_(1, s_kt, Y1[:, m_rc:, :])
+            Y_full.index_copy_(1, d_kt, Y2)
+        z_ref = P_ref + Y_full[:, :, 0]        # [B, ndt]
+        Z_E = Ep.unsqueeze(0) - Y_full[:, :, 1:]  # [B, ndt, K]
+        Z_basis = torch.cat([z_ref.unsqueeze(2), Z_E], dim=2)  # [B, ndt, 1 + K]
+
+        H_mom = z.new_zeros((B, 1 + K, 1 + K))
+        H_mom[:, 0, 0] = 1.0
+        H_mom[:, 0, 1:] = ds_bar
+        H_mom[:, 1:, 0] = ds_bar
+        H_mom[:, 1:, 1:] = dSigma
+
+        g_a0 = 2.0 * (z_ref + torch.bmm(Z_E, ds_bar.unsqueeze(2)).squeeze(2))
+        G_M_quad = -torch.bmm(torch.bmm(Z_basis, H_mom), Z_basis.transpose(1, 2))
+        K_inv = torch.cat([
+            torch.cat([S_inv, -X], dim=2),
+            torch.cat([-X.transpose(-1, -2), torch.diag_embed(inv_d) + torch.bmm(W, X)], dim=2),
+        ], dim=1)
+        K_sq = torch.bmm(K_inv, K_inv)
+        if not env["has_pin"]:
+            T_left = torch.cat([torch.matmul(N_rc, K_sq[:, :m_rc, :]), K_sq[:, m_rc:, :]], dim=1)
+            G_M_tr = torch.cat([torch.matmul(T_left[:, :, :m_rc], N_rc_T), T_left[:, :, m_rc:]], dim=2)
+        else:
+            G_M_tr = torch.matmul(torch.matmul(env["N_E"], K_sq), env["N_E_T"])
+        G_M = G_M_quad - mu * G_M_tr
+        g_dt = 1.0 + torch.diagonal(G_M, dim1=-2, dim2=-1)
+        g_F_a0_4 = 0.5 * g_a0[:, env["lin_a0_4"]].transpose(1, 2)
+        g_F_M_6 = -G_M.view(B, ndt * ndt)[:, env["lin_gather_6"]].transpose(1, 2)
+        g_F = g_F_u0 + torch.cat([g_F_a0_4, g_F_M_6], dim=2).index_select(2, env["ch_perm_10"])
+        g_z = torch.cat([g_F.reshape(B, nF), g_dt, g_p.unsqueeze(1)], dim=1) * env["S_sc"]
+        g_z = torch.where(valid.unsqueeze(1), g_z, torch.zeros_like(g_z))
+        return val, g_z, valid, U_cl
+
+    def solve_cluster_batch(
+        self, Hr, Hc, S_cl_np: np.ndarray, M_cl_np: np.ndarray, stage_plan,
+        R_reg: float = 0.0, precision="fp32", z_init_np=None, pin_s: int = 0, pin_d: int = 0,
+        early_stop_val: float | None = None, trim_target: float | None = None,
+    ):
+        """Batched sync-free L-BFGS optimizing centroid-shifted smooth-max over multi-orbit clusters!
+        stage_plan: sequence of (use_tiled, tau, mu, beta, n_it).
+        """
+        env = self._get_env(Hr, Hc, pin_s, pin_d, precision)
+        dev = self.device; dtype = env["dtype"]
+        B = len(S_cl_np); ndt = self.ndt; nF = self.ncell * 10; nvars = nF + ndt + 1
+
+        S_act = torch.tensor(S_cl_np, device=dev, dtype=dtype)
+        M_act = torch.tensor(M_cl_np, device=dev, dtype=dtype)
+        if z_init_np is not None:
+            z = torch.tensor(z_init_np, device=dev, dtype=dtype)
+        else:
+            z = torch.zeros((B, nvars), device=dev, dtype=dtype)
+            z[:, nF:nF + ndt] = 2.4; z[:, -1] = 12.5
+
+        hist_m = 10 if precision == "fp32" else 12
+        p_hi = 25.0
+        slope_floor = 4e-4 if precision == "fp32" else 1e-8
+        curv_floor = 1e-11 if precision == "fp32" else 1e-14
+
+        z_out_all = z.clone()
+        act_idx = torch.arange(B, device=dev, dtype=torch.long)
+        z_act = z
+
+        for st_idx, (use_t, tau, mu, beta, n_it) in enumerate(stage_plan):
+            B_act = int(act_idx.numel())
+            if B_act == 0:
+                break
+            # Compute exact centroid of active cluster members for numerical stability:
+            denom = M_act.sum(dim=1, keepdim=True).clamp(min=1.0)
+            S_ref = (S_act * M_act.unsqueeze(2)).sum(dim=1) / denom
+            dS_act = (S_act - S_ref.unsqueeze(1)) * M_act.unsqueeze(2)
+
+            f, g, valid, U_cl = self._fg_cluster(env, z_act, S_ref, dS_act, M_act, float(beta), float(tau), float(mu), bool(use_t), True, R_reg=R_reg)
+            for bump in (0.04, 0.15, 0.5, 1.2):
+                need_b = ~valid
+                if not bool(need_b.any()): break
+                z_act[need_b, nF:nF + ndt] += float(bump * 3.0)
+                f, g, valid, U_cl = self._fg_cluster(env, z_act, S_ref, dS_act, M_act, float(beta), float(tau), float(mu), bool(use_t), True, R_reg=R_reg)
+
+            S_h = torch.zeros((hist_m, B_act, nvars), device=dev, dtype=dtype)
+            Y_h = torch.zeros((hist_m, B_act, nvars), device=dev, dtype=dtype)
+            R_h = torch.zeros((hist_m, B_act), device=dev, dtype=dtype)
+            h_cnt = 0; h_pos = 0
+            gamma = torch.ones(B_act, device=dev, dtype=dtype)
+            won_act = torch.zeros(B_act, device=dev, dtype=torch.bool)
+            if early_stop_val is not None:
+                u_max = torch.where(M_act > 0.5, U_cl, torch.full_like(U_cl, -1e20)).max(dim=1).values
+                won_act = valid & (u_max < float(early_stop_val))
+            done = won_act.clone()
+
+            for it in range(n_it):
+                if bool(done.all()):
+                    break
+                q = g.clone(); alphas = [None] * h_cnt
+                for i in range(h_cnt - 1, -1, -1):
+                    idx = (h_pos - 1 - (h_cnt - 1 - i)) % hist_m
+                    al = R_h[idx] * (S_h[idx] * q).sum(dim=1)
+                    alphas[i] = al; q = q - al.unsqueeze(1) * Y_h[idx]
+                r_vec = gamma.unsqueeze(1) * q
+                for i in range(h_cnt):
+                    idx = (h_pos - 1 - (h_cnt - 1 - i)) % hist_m
+                    be = R_h[idx] * (Y_h[idx] * r_vec).sum(dim=1)
+                    r_vec = r_vec + (alphas[i] - be).unsqueeze(1) * S_h[idx]
+                d = -r_vec
+                at_lo = (z_act[:, -1] <= 0.0) & (d[:, -1] < 0.0)
+                at_hi = (z_act[:, -1] >= p_hi) & (d[:, -1] > 0.0)
+                d[:, -1] = torch.where(at_lo | at_hi, torch.zeros_like(d[:, -1]), d[:, -1])
+                slope = (g * d).sum(dim=1)
+                bad_d = slope >= -1e-16
+                d = torch.where(bad_d.unsqueeze(1), -g, d)
+                slope = torch.where(bad_d, (g * d).sum(dim=1), slope)
+                d = torch.where(done.unsqueeze(1), torch.zeros_like(d), d)
+
+                step = torch.ones(B_act, device=dev, dtype=dtype)
+                acc = done.clone(); z_new = z_act.clone()
+                for _ls in range(8):
+                    z_try = z_act + step.unsqueeze(1) * d
+                    z_try[:, -1] = z_try[:, -1].clamp(0.0, p_hi)
+                    f_try, _, v_try, _ = self._fg_cluster(env, z_try, S_ref, dS_act, M_act, float(beta), float(tau), float(mu), bool(use_t), False, R_reg=R_reg)
+                    ok = (~acc) & v_try & (f_try <= f + 1e-4 * step * slope)
+                    z_new = torch.where(ok.unsqueeze(1), z_try, z_new)
+                    acc = acc | ok
+                    step = torch.where(acc, step, step * 0.45)
+                    if _ls >= 2 and bool(acc.all()):
+                        break
+
+                moved = acc & (~done)
+                f_chk, g_new, v_chk, U_new = self._fg_cluster(env, z_new, S_ref, dS_act, M_act, float(beta), float(tau), float(mu), bool(use_t), True, R_reg=R_reg)
+                ok_g = moved & v_chk
+                s_vec = torch.where(ok_g.unsqueeze(1), z_new - z_act, torch.zeros_like(z_act))
+                y_vec = torch.where(ok_g.unsqueeze(1), g_new - g, torch.zeros_like(g))
+                sy = (s_vec * y_vec).sum(dim=1); yy = (y_vec * y_vec).sum(dim=1)
+                upd = ok_g & (sy > curv_floor * torch.sqrt((s_vec * s_vec).sum(dim=1) * yy + 1e-30))
+                S_h[h_pos] = torch.where(upd.unsqueeze(1), s_vec, torch.zeros_like(s_vec))
+                Y_h[h_pos] = torch.where(upd.unsqueeze(1), y_vec, torch.zeros_like(y_vec))
+                R_h[h_pos] = torch.where(upd, 1.0 / sy.clamp(min=1e-30), torch.zeros_like(sy))
+                gamma = torch.where(upd, (sy / yy.clamp(min=1e-30)).clamp(1e-6, 1e6), gamma)
+                h_pos = (h_pos + 1) % hist_m; h_cnt = min(hist_m, h_cnt + 1)
+                z_act = torch.where(ok_g.unsqueeze(1), z_new, z_act)
+                f = torch.where(ok_g, f_chk, f)
+                g = torch.where(ok_g.unsqueeze(1), g_new, g)
+                U_cl = torch.where(ok_g.unsqueeze(1), U_new, U_cl)
+                if early_stop_val is not None:
+                    u_max = torch.where(M_act > 0.5, U_cl, torch.full_like(U_cl, -1e20)).max(dim=1).values
+                    won_act = won_act | (ok_g & (u_max < float(early_stop_val)))
+                done = done | won_act | (~ok_g) | ((-slope) < slope_floor)
+                if (it & 7) == 7 and bool(done.all()):
+                    break
+
+            # Adaptive outlier trimming between tiled stages:
+            if trim_target is not None and bool(use_t) and st_idx < len(stage_plan) - 1 and S_act.shape[1] >= 4:
+                u_masked = torch.where(M_act > 0.5, U_cl, torch.full_like(U_cl, -1e20))
+                u_max = u_masked.max(dim=1).values
+                u_min = torch.where(M_act > 0.5, U_cl, torch.full_like(U_cl, 1e20)).min(dim=1).values
+                n_act_c = (M_act > 0.5).sum(dim=1)
+                n_good_c = ((M_act > 0.5) & (U_cl < float(trim_target) + 0.5)).sum(dim=1)
+                need_trim = (~won_act) & (u_max > float(trim_target) + 0.05) & (n_act_c >= 4) & (n_good_c >= 2)
+                if bool(need_trim.any()):
+                    u_sort = torch.where(M_act > 0.5, U_cl, torch.full_like(U_cl, 1e20))
+                    order = torch.argsort(u_sort, dim=1)
+                    ranks = torch.empty_like(order)
+                    ranks.scatter_(1, order, torch.arange(S_act.shape[1], device=dev).unsqueeze(0).expand(B_act, -1))
+                    keep_k = torch.clamp((n_act_c * 65) // 100, min=2).unsqueeze(1)
+                    trimmed_m = torch.where((ranks < keep_k) & (M_act > 0.5), M_act, torch.zeros_like(M_act))
+                    M_act = torch.where(need_trim.unsqueeze(1), trimmed_m, M_act)
+                if st_idx >= len(stage_plan) - 2:
+                    won_act = won_act | (u_min > float(trim_target) + 2.5)
+
+            z_out_all.index_copy_(0, act_idx, z_act)
+            if bool(won_act.any()):
+                keep_m = ~won_act
+                act_idx = act_idx[keep_m]
+                z_act = z_act[keep_m].contiguous()
+                S_act = S_act[keep_m].contiguous()
+                M_act = M_act[keep_m].contiguous()
+
+        return z_out_all.cpu().numpy()
+
+    def audit_batch_gpu_fp64(
+        self, Hr, Hc, z_np: np.ndarray, dt_bump: float = 0.0004,
+        pin_s: int = 0, pin_d: int = 0, skip_f32_round: bool = False, lmin_min: float = 1e-4,
+    ):
         env = self._get_env(Hr, Hc, pin_s, pin_d, "fp64")
         dev = self.device; n = self.n; nd = self.nd; ndt = self.ndt; nF = self.ncell * 10
         B_tot = len(z_np)
         z_in = np.array(z_np, dtype=np.float64, copy=True)
-        z_in[:, nF:nF + ndt] += dt_bump / 0.25
-        # Quantize F to exact float32 BEFORE auditing so stored F_f32 matches audited certificate bit-for-bit!
-        F_f32 = (z_in[:, :nF] * 0.02).astype(np.float32)
-        z_in[:, :nF] = F_f32.astype(np.float64) / 0.02
+        if dt_bump != 0.0:
+            z_in[:, nF:nF + ndt] += dt_bump / 0.25
+        if not skip_f32_round:
+            # Quantize F to exact float32 BEFORE auditing so stored F_f32 matches audited certificate bit-for-bit!
+            F_f32 = (z_in[:, :nF] * 0.02).astype(np.float32)
+            z_in[:, :nF] = F_f32.astype(np.float64) / 0.02
         z_t = torch.tensor(z_in, device=dev, dtype=torch.float64)
         F, dt, pv, a0, Mtt = self._build_a0_M(env, z_t)
         s_kt = env["s_keep_t"]; d_kt = env["d_keep_t"]
@@ -978,7 +1265,7 @@ class GeneralProverGPU:
         B_blk = torch.cat([q_rd, q_sd], dim=1)
         W = inv_d.unsqueeze(2) * B_blk.transpose(-1, -2)
         L_s, info = torch.linalg.cholesky_ex(A_blk - torch.bmm(B_blk, W))
-        lmin_ok = torch.diagonal(L_s, dim1=-2, dim2=-1).min(dim=1).values > 1e-4
+        lmin_ok = torch.diagonal(L_s, dim1=-2, dim2=-1).min(dim=1).values > float(lmin_min)
         valid = d_ok & (info == 0) & lmin_ok
         L_safe = torch.where(valid.view(B_tot, 1, 1), L_s, env["eye_m1"])
 
@@ -1176,13 +1463,396 @@ def run_analytic_grad_selftest(prover: GeneralProverGPU):
         fd = float((vp - vm) / (2.0 * eps))
         max_err = max(max_err, abs(float(g0[0, idx]) - fd))
     assert max_err < 1e-7, f"Tiled grad mismatch: {max_err:.2e}"
+
+    # Verify multi-orbit cluster smooth-max analytic gradient (unpinned + R_reg > 0, and pinned with mask!):
+    max_cl_err = 0.0
+    for ps, pd, r_reg in ((0, 0, 0.25), (1, -1, 0.0)):
+        env_c = prover._get_env(H, H, ps, pd, "fp64")
+        K = env_c["K"]
+        S_cl = torch.randn(1, 5, K, device=prover.device, dtype=torch.float64) * 1.5
+        M_cl = torch.tensor([[1.0, 1.0, 1.0, 1.0, 0.0]], device=prover.device, dtype=torch.float64)
+        S_ref = (S_cl * M_cl.unsqueeze(2)).sum(dim=1) / M_cl.sum(dim=1, keepdim=True)
+        dS_cl = (S_cl - S_ref.unsqueeze(1)) * M_cl.unsqueeze(2)
+        _, gc0, okc, _ = prover._fg_cluster(env_c, z, S_ref, dS_cl, M_cl, 6.0, 0.05, 0.004, True, True, R_reg=r_reg)
+        assert bool(okc[0])
+        for idx in test_idx:
+            zp = z.clone(); zp[0, idx] += eps
+            zm = z.clone(); zm[0, idx] -= eps
+            vp, _, _, _ = prover._fg_cluster(env_c, zp, S_ref, dS_cl, M_cl, 6.0, 0.05, 0.004, True, False, R_reg=r_reg)
+            vm, _, _, _ = prover._fg_cluster(env_c, zm, S_ref, dS_cl, M_cl, 6.0, 0.05, 0.004, True, False, R_reg=r_reg)
+            fd = float((vp - vm) / (2.0 * eps))
+            max_cl_err = max(max_cl_err, abs(float(gc0[0, idx]) - fd))
+    assert max_cl_err < 1e-7, f"Cluster tiled grad mismatch: {max_cl_err:.2e}"
+
     if prover.is_uniform_2x2:
         mode = "analytic T2x2"
     elif prover.is_analytic_12:
         mode = f"zero-autograd analytic {len(prover.cell_idx_2x2)}x(2x2) + {len(prover.cell_idx_1x2)}x(1x2) + {len(prover.cell_idx_2x1)}x(2x1) + {len(prover.cell_idx_1x1)}x(1x1)"
     else:
         mode = f"hybrid analytic {len(prover.cell_idx_2x2)}x(2x2) + {len(prover.rest_cells_global)} rest cells"
-    print(f"  [SELF-TEST] {mode} gradient verified (max fd err = {max_err:.2e})", flush=True)
+    print(f"  [SELF-TEST] {mode} gradient verified (point fd={max_err:.2e}, cluster fd={max_cl_err:.2e})", flush=True)
+
+
+def build_spatial_clusters(
+    S_pts: np.ndarray,
+    best_sc_pts: np.ndarray | None,
+    target: float,
+    cluster_size: int,
+    rng: np.random.Generator,
+    strat_rc: bool = True,
+):
+    """Fast O(M log M) stratified recursive variance-axis bisection into spatial clusters of size <= cluster_size.
+    Returns (S_cl [N_cl, C_max, K], M_cl [N_cl, C_max], boxes: list[np.ndarray of local indices]).
+    """
+    M, K = S_pts.shape
+    if M == 0:
+        return np.zeros((0, 1, K), np.float64), np.zeros((0, 1), np.float64), []
+    csz = max(2, int(cluster_size))
+
+    # Stratify by (row_sum, col_sum, difficulty_tier) so orbits inside each cluster share optimal tilt p & difficulty:
+    strata: dict[tuple, list[int]] = defaultdict(list)
+    k_half = K // 2
+    if strat_rc and (K % 2 == 0):
+        r_sum = np.rint(S_pts[:, :k_half].sum(axis=1)).astype(np.int64)
+        c_sum = np.rint(S_pts[:, k_half:].sum(axis=1)).astype(np.int64)
+    else:
+        r_sum = np.zeros(M, dtype=np.int64)
+        c_sum = np.zeros(M, dtype=np.int64)
+    if best_sc_pts is not None:
+        tiers = np.where(best_sc_pts < target + 0.5, 0, np.where(best_sc_pts < target + 1.5, 1, 2))
+    else:
+        tiers = np.zeros(M, dtype=np.int64)
+    for i in range(M):
+        strata[(int(r_sum[i]), int(c_sum[i]), int(tiers[i]))].append(i)
+
+    boxes: list[np.ndarray] = []
+    for idx_list in strata.values():
+        stack = [np.array(idx_list, dtype=np.int64)]
+        while stack:
+            cur = stack.pop()
+            if len(cur) <= csz:
+                boxes.append(cur)
+                continue
+            pts = S_pts[cur]
+            spread = np.ptp(pts, axis=0)
+            ax = int(np.argmax(spread))
+            if spread[ax] <= 0.0:
+                for s0 in range(0, len(cur), csz):
+                    boxes.append(cur[s0:s0 + csz])
+                continue
+            ord_i = np.argsort(pts[:, ax], kind="mergesort")
+            mid = len(cur) // 2
+            stack.append(cur[ord_i[:mid]])
+            stack.append(cur[ord_i[mid:]])
+
+    # Shuffle boxes so parallel GPU batches sample geographically separated clusters:
+    perm = rng.permutation(len(boxes))
+    boxes = [boxes[int(i)] for i in perm]
+    N_cl = len(boxes)
+    C_max = max(len(b) for b in boxes)
+    S_cl = np.zeros((N_cl, C_max, K), dtype=np.float64)
+    M_cl = np.zeros((N_cl, C_max), dtype=np.float64)
+    for bi, b in enumerate(boxes):
+        lb = len(b)
+        S_cl[bi, :lb, :] = S_pts[b]
+        M_cl[bi, :lb] = 1.0
+    return S_cl, M_cl, boxes
+
+
+def empty_v3_pool(ncell: int, ndt: int) -> dict[str, np.ndarray]:
+    return dict(
+        q16=np.zeros((0, ncell, 10), dtype=np.int16),
+        qscale=np.zeros((0, 10), dtype=np.float64),
+        qdt=np.zeros((0, ndt), dtype=np.float64),
+        qp=np.zeros((0,), dtype=np.float64),
+        f32=np.zeros((0, ncell, 10), dtype=np.float32),
+        dt=np.zeros((0, ndt), dtype=np.float64),
+        p=np.zeros((0,), dtype=np.float64),
+    )
+
+
+def prune_and_quantize_pool_v3(
+    prover: GeneralProverGPU,
+    Hr: tuple[int, ...],
+    Hc: tuple[int, ...],
+    certs_list: list,
+    S_targets_np: np.ndarray,
+    target_branch_ids: np.ndarray,
+    branch_specs: list[tuple],
+    pin_s: int,
+    pin_d: int,
+    thr_prover: float,
+    use_abs_lin: bool = True,
+    quantize_i16: bool = True,
+):
+    """Global greedy set-cover pruning + exact GPU-FP64-verified int16 quantization with seamless FP32 fallback!
+    branch_specs:
+      - If use_abs_lin=True: [(perm_inv_list_t, perm_list_t, None)] (single branch taking -|lv @ spg|).
+      - If use_abs_lin=False: [(perm_inv_list_t, perm_list_t, sign_list), ...] indexed by target_branch_ids.
+    Returns (v3_pool_dict, (orig_count, pruned_count, n_q16, n_f32)).
+    """
+    ncell = prover.ncell; ndt = prover.ndt; nF = ncell * 10
+    K = len(Hr) + len(Hc); K2 = K * K
+    orig_n = len(certs_list)
+    M_t = len(S_targets_np)
+    if orig_n == 0 or M_t == 0:
+        return empty_v3_pool(ncell, ndt), (orig_n, 0, 0, 0)
+
+    F_all_f32, dt_all_f64, p_all_f64 = pack_z_list_f32(certs_list, prover.var_scale_np, ncell, ndt)
+    inv_scale = 1.0 / prover.var_scale_np
+
+    def _to_z_chunk(F_chunk_f64: np.ndarray, dt_chunk: np.ndarray, p_chunk: np.ndarray) -> np.ndarray:
+        mc = len(p_chunk)
+        xv = np.empty((mc, nF + ndt + 1), dtype=np.float64)
+        xv[:, :nF] = F_chunk_f64.reshape(mc, nF)
+        xv[:, nF:nF + ndt] = dt_chunk
+        xv[:, -1] = p_chunk
+        xv *= inv_scale[None, :]
+        return xv
+
+    S_t = torch.tensor(S_targets_np, device=prover.device, dtype=torch.float64)
+    S_32 = S_t.to(torch.float32).contiguous()
+    max_s = float(torch.max(S_32.abs()).item()) if len(S_32) > 0 else 1.0
+    max_s2 = max_s * max_s
+    # Accept hits up to thr_prover + 5e-6 (still 5x stricter than C++ verifier's target - 1e-6) so 1-ULP pack/unpack
+    # or cuSOLVER batch-size differences can never flip a borderline verified hit!
+    thr_check = float(thr_prover) + 5e-6
+    br_targets_idx = [np.flatnonzero(target_branch_ids == bi) for bi in range(len(branch_specs))]
+    br_targets_t = [torch.tensor(arr, device=prover.device, dtype=torch.long) for arr in br_targets_idx]
+
+    # Step 1: Global exact FP64 hit collection across all candidate certs:
+    hits_r_all: list[np.ndarray] = []
+    hits_c_all: list[np.ndarray] = []
+    CERT_CHUNK = 512
+    M_CHUNK = 65536
+    for c0 in range(0, orig_n, CERT_CHUNK):
+        c1 = min(orig_n, c0 + CERT_CHUNK)
+        z_c = _to_z_chunk(F_all_f32[c0:c1].astype(np.float64), dt_all_f64[c0:c1], p_all_f64[c0:c1])
+        _, bcs, lvs, qms, val = prover.audit_batch_gpu_fp64(Hr, Hc, z_c, dt_bump=0.0, pin_s=pin_s, pin_d=pin_d, skip_f32_round=True, lmin_min=2e-5)
+        ok_i = torch.nonzero(val, as_tuple=False).squeeze(1)
+        if len(ok_i) == 0:
+            continue
+        ok_np = ok_i.cpu().numpy()
+        bcs_o = bcs.index_select(0, ok_i); lvs_o = lvs.index_select(0, ok_i); qms_o = qms.index_select(0, ok_i)
+        C = len(ok_i)
+        bc32 = bcs_o.to(torch.float32)[:, None]
+        # Rigorous per-cert L1 FP32 screen error bound (handles large |lv|/|qm| cancellation even when |bc| is small!):
+        lv_l1 = lvs_o.abs().sum(dim=1, keepdim=True).to(torch.float32)
+        qm_l1 = qms_o.abs().sum(dim=(1, 2)).unsqueeze(1).to(torch.float32)
+        scr_thr = float(thr_check) + 2e-4 * (bc32.abs() + lv_l1 * max_s + qm_l1 * max_s2) + 1.5
+
+        for bi, (pinv_list, pt_list, sgn_list) in enumerate(branch_specs):
+            t_loc_np = br_targets_idx[bi]
+            if len(t_loc_np) == 0:
+                continue
+            t_loc_t = br_targets_t[bi]
+            lv32_p = [lvs_o.index_select(1, ip).to(torch.float32).contiguous() for ip in pinv_list]
+            qm32_p = [qms_o.index_select(1, ip).index_select(2, ip).reshape(C, K2).to(torch.float32).contiguous() for ip in pinv_list]
+            Nt = len(t_loc_np)
+            for m0 in range(0, Nt, M_CHUNK):
+                m1 = min(Nt, m0 + M_CHUNK)
+                sub_t = t_loc_t[m0:m1]
+                sp_sub = S_32.index_select(0, sub_t)
+                out_sub = (sp_sub[:, :, None] * sp_sub[:, None, :]).reshape(m1 - m0, K2)
+                sp_T = sp_sub.T; out_T = out_sub.T
+                b32 = torch.full((C, m1 - m0), 1e9, device=prover.device, dtype=torch.float32)
+                for gi in range(len(pt_list)):
+                    if use_abs_lin:
+                        b32 = torch.minimum(b32, bc32 + torch.matmul(qm32_p[gi], out_T) - torch.matmul(lv32_p[gi], sp_T).abs())
+                    else:
+                        b32 = torch.minimum(b32, bc32 + torch.matmul(qm32_p[gi], out_T) + float(sgn_list[gi]) * torch.matmul(lv32_p[gi], sp_T))
+                cci, cmi = torch.nonzero(b32 < scr_thr, as_tuple=True)
+                if len(cci) > 0:
+                    for p0 in range(0, len(cci), 262144):
+                        cs = cci[p0:p0 + 262144]; ms = cmi[p0:p0 + 262144]
+                        spc = S_t.index_select(0, sub_t.index_select(0, ms))
+                        bcc = bcs_o.index_select(0, cs); lvc = lvs_o.index_select(0, cs); qmc = qms_o.index_select(0, cs)
+                        b64 = torch.full((len(cs),), 1e9, device=prover.device, dtype=torch.float64)
+                        if use_abs_lin:
+                            for pt in pt_list:
+                                spg = spc.index_select(1, pt)
+                                b64 = torch.minimum(b64, bcc + torch.einsum("pi,pij,pj->p", spg, qmc, spg) - (lvc * spg).sum(dim=1).abs())
+                        else:
+                            for pt, sgn in zip(pt_list, sgn_list):
+                                spg = spc.index_select(1, pt)
+                                b64 = torch.minimum(b64, bcc + torch.einsum("pi,pij,pj->p", spg, qmc, spg) + float(sgn) * (lvc * spg).sum(dim=1))
+                        cf = b64 < thr_check
+                        if bool(cf.any()):
+                            hits_r_all.append(c0 + ok_np[cs[cf].cpu().numpy()])
+                            hits_c_all.append(t_loc_np[ms[cf].cpu().numpy() + m0])
+
+    # Pure-FP64 rescue sweep (zero FP32 pre-screen!) if any rare extreme-magnitude target was missed above:
+    covered_mask = np.zeros(M_t, dtype=bool)
+    if hits_c_all:
+        for hc_arr in hits_c_all:
+            covered_mask[hc_arr] = True
+    miss_ids = np.flatnonzero(~covered_mask)
+    if len(miss_ids) > 0:
+        for c0 in range(0, orig_n, CERT_CHUNK):
+            c1 = min(orig_n, c0 + CERT_CHUNK)
+            z_c = _to_z_chunk(F_all_f32[c0:c1].astype(np.float64), dt_all_f64[c0:c1], p_all_f64[c0:c1])
+            _, bcs, lvs, qms, val = prover.audit_batch_gpu_fp64(Hr, Hc, z_c, dt_bump=0.0, pin_s=pin_s, pin_d=pin_d, skip_f32_round=True, lmin_min=5e-6)
+            ok_i = torch.nonzero(val, as_tuple=False).squeeze(1)
+            if len(ok_i) == 0:
+                continue
+            ok_np = ok_i.cpu().numpy()
+            bcs_o = bcs.index_select(0, ok_i); lvs_o = lvs.index_select(0, ok_i); qms_o = qms.index_select(0, ok_i)
+            for bi, (_, pt_list, sgn_list) in enumerate(branch_specs):
+                sub_m = miss_ids[target_branch_ids[miss_ids] == bi]
+                if len(sub_m) == 0:
+                    continue
+                spc = S_t.index_select(0, torch.tensor(sub_m, device=prover.device, dtype=torch.long))
+                b64 = torch.full((len(ok_i), len(sub_m)), 1e9, device=prover.device, dtype=torch.float64)
+                if use_abs_lin:
+                    for pt in pt_list:
+                        spg = spc.index_select(1, pt)
+                        qv = torch.einsum("mi,cij,mj->cm", spg, qms_o, spg)
+                        lv = torch.matmul(lvs_o, spg.T).abs()
+                        b64 = torch.minimum(b64, bcs_o[:, None] + qv - lv)
+                else:
+                    for pt, sgn in zip(pt_list, sgn_list):
+                        spg = spc.index_select(1, pt)
+                        qv = torch.einsum("mi,cij,mj->cm", spg, qms_o, spg)
+                        lv = float(sgn) * torch.matmul(lvs_o, spg.T)
+                        b64 = torch.minimum(b64, bcs_o[:, None] + qv + lv)
+                ci_m, mi_m = torch.nonzero(b64 < thr_check, as_tuple=True)
+                if len(ci_m) > 0:
+                    hits_r_all.append(c0 + ok_np[ci_m.cpu().numpy()])
+                    hits_c_all.append(sub_m[mi_m.cpu().numpy()])
+
+    assert hits_r_all, f"Global greedy set-cover found zero hits for {Hr}x{Hc}!"
+    hr = np.concatenate(hits_r_all); hc = np.concatenate(hits_c_all)
+    order_r = np.argsort(hr, kind="mergesort"); hr_s = hr[order_r]; hc_s = hc[order_r]
+    c_ptr = np.searchsorted(hr_s, np.arange(orig_n + 1))
+    order_col = np.argsort(hc, kind="mergesort"); col_r = hr[order_col]; col_c = hc[order_col]
+    col_ptr = np.searchsorted(col_c, np.arange(M_t + 1))
+
+    gains = (c_ptr[1:] - c_ptr[:-1]).astype(np.int64)
+    col_alive = np.ones(M_t, dtype=bool)
+    kept_ids: list[int] = []
+    assigned_targets: list[np.ndarray] = []
+    while True:
+        bi = int(np.argmax(gains))
+        if int(gains[bi]) <= 0:
+            break
+        cols_hit = hc_s[c_ptr[bi]:c_ptr[bi + 1]]
+        new_dead = cols_hit[col_alive[cols_hit]]
+        if len(new_dead) == 0:
+            gains[bi] = 0
+            continue
+        col_alive[new_dead] = False
+        for col_i in new_dead.tolist():
+            owners = col_r[col_ptr[col_i]:col_ptr[col_i + 1]]
+            gains[owners] -= 1
+        kept_ids.append(bi)
+        assigned_targets.append(new_dead.copy())
+
+    uncov = int(col_alive.sum())
+    assert uncov == 0, f"Global greedy set-cover left {uncov}/{M_t} targets uncovered on {Hr}x{Hc} pin=({pin_s},{pin_d})!"
+    M_k = len(kept_ids)
+    kept_idx_np = np.array(kept_ids, dtype=np.int64)
+    F_k = F_all_f32[kept_idx_np]
+    dt_k = dt_all_f64[kept_idx_np]
+    p_k = p_all_f64[kept_idx_np]
+
+    if not quantize_i16:
+        pool = empty_v3_pool(ncell, ndt)
+        pool["f32"] = np.ascontiguousarray(F_k, dtype=np.float32)
+        pool["dt"] = np.ascontiguousarray(dt_k, dtype=np.float64)
+        pool["p"] = np.ascontiguousarray(p_k, dtype=np.float64)
+        return pool, (orig_n, M_k, 0, M_k)
+
+    # Step 2: Per-channel INT16 quantization + exact round-trip FP64 audit verification + seamless FP32 fallback!
+    F_k64 = F_k.astype(np.float64)
+    abs_max = np.max(np.abs(F_k64), axis=1)  # [M_k, 10]
+    scale_k = np.where(abs_max > 0.0, abs_max / 32767.0, 0.0)
+    safe_sc = np.where(scale_k > 0.0, scale_k, 1.0)
+    F_q16 = np.where(
+        scale_k[:, None, :] > 0.0,
+        np.clip(np.rint(F_k64 / safe_sc[:, None, :]), -32767.0, 32767.0),
+        0.0,
+    ).astype(np.int16)
+    F_deq = F_q16.astype(np.float64) * scale_k[:, None, :]
+    dt_q_out = dt_k.copy()
+    q_ok = np.zeros(M_k, dtype=bool)
+
+    def _verify_deq_subset(sub_ids: np.ndarray, dt_bump: float):
+        """Audit exact dequantized FP64 certs on GPU and verify EVERY assigned target still < thr_prover."""
+        if len(sub_ids) == 0:
+            return
+        for s0 in range(0, len(sub_ids), CERT_CHUNK):
+            sub_c = sub_ids[s0:s0 + CERT_CHUNK]
+            dt_try = dt_k[sub_c] + dt_bump
+            z_c = _to_z_chunk(F_deq[sub_c], dt_try, p_k[sub_c])
+            _, bcs, lvs, qms, val = prover.audit_batch_gpu_fp64(
+                Hr, Hc, z_c, dt_bump=0.0, pin_s=pin_s, pin_d=pin_d, skip_f32_round=True
+            )
+            val_np = val.cpu().numpy()
+            # Collect all (local_cert_idx, target_idx) pairs for valid certs in this chunk:
+            pair_c = []
+            pair_t = []
+            pair_b = []
+            for li, ci in enumerate(sub_c.tolist()):
+                if not val_np[li]:
+                    continue
+                tgts = assigned_targets[ci]
+                pair_c.append(np.full(len(tgts), li, dtype=np.int64))
+                pair_t.append(tgts)
+                pair_b.append(target_branch_ids[tgts])
+            if not pair_c:
+                continue
+            pc_all = np.concatenate(pair_c); pt_all = np.concatenate(pair_t); pb_all = np.concatenate(pair_b)
+            # Check each branch in exact FP64 on GPU:
+            cert_fail = np.zeros(len(sub_c), dtype=bool)
+            cert_fail[~val_np] = True
+            for bi, (_, pt_list, sgn_list) in enumerate(branch_specs):
+                bm = np.flatnonzero(pb_all == bi)
+                if len(bm) == 0:
+                    continue
+                for p0 in range(0, len(bm), 262144):
+                    sl = bm[p0:p0 + 262144]
+                    cs_t = torch.tensor(pc_all[sl], device=prover.device, dtype=torch.long)
+                    ts_t = torch.tensor(pt_all[sl], device=prover.device, dtype=torch.long)
+                    spc = S_t.index_select(0, ts_t)
+                    bcc = bcs.index_select(0, cs_t); lvc = lvs.index_select(0, cs_t); qmc = qms.index_select(0, cs_t)
+                    b64 = torch.full((len(sl),), 1e9, device=prover.device, dtype=torch.float64)
+                    if use_abs_lin:
+                        for pt in pt_list:
+                            spg = spc.index_select(1, pt)
+                            b64 = torch.minimum(b64, bcc + torch.einsum("pi,pij,pj->p", spg, qmc, spg) - (lvc * spg).sum(dim=1).abs())
+                    else:
+                        for pt, sgn in zip(pt_list, sgn_list):
+                            spg = spc.index_select(1, pt)
+                            b64 = torch.minimum(b64, bcc + torch.einsum("pi,pij,pj->p", spg, qmc, spg) + float(sgn) * (lvc * spg).sum(dim=1))
+                    bad_p = (b64 >= thr_check).cpu().numpy()
+                    if np.any(bad_p):
+                        cert_fail[pc_all[sl[bad_p]]] = True
+            passed_loc = np.flatnonzero(~cert_fail)
+            if len(passed_loc) > 0:
+                passed_ci = sub_c[passed_loc]
+                q_ok[passed_ci] = True
+                if dt_bump != 0.0:
+                    dt_q_out[passed_ci] = dt_k[passed_ci] + dt_bump
+
+    # Try exact dt_bump=0.0 first, then gentle bumps for certs whose lmin nudged slightly:
+    for bump in (0.0, 0.0005, 0.0015):
+        rem = np.flatnonzero(~q_ok)
+        if len(rem) == 0:
+            break
+        _verify_deq_subset(rem, bump)
+
+    qi_ids = np.flatnonzero(q_ok)
+    fi_ids = np.flatnonzero(~q_ok)
+    pool = dict(
+        q16=np.ascontiguousarray(F_q16[qi_ids], dtype=np.int16),
+        qscale=np.ascontiguousarray(scale_k[qi_ids], dtype=np.float64),
+        qdt=np.ascontiguousarray(dt_q_out[qi_ids], dtype=np.float64),
+        qp=np.ascontiguousarray(p_k[qi_ids], dtype=np.float64),
+        f32=np.ascontiguousarray(F_k[fi_ids], dtype=np.float32),
+        dt=np.ascontiguousarray(dt_k[fi_ids], dtype=np.float64),
+        p=np.ascontiguousarray(p_k[fi_ids], dtype=np.float64),
+    )
+    return pool, (orig_n, M_k, len(qi_ids), len(fi_ids))
 
 
 def save_proof_archive(
@@ -1193,41 +1863,67 @@ def save_proof_archive(
     H5: tuple[int, ...],
     tiles: tuple[int, ...],
     n_orbits: int,
-    kept_h5_z: list[np.ndarray],
-    kept_s_z: list[np.ndarray],
-    kept_sd_same_z: list[np.ndarray],
-    kept_sd_opp_z: list[np.ndarray],
-    sb_certs: dict[tuple, list[np.ndarray]],
+    kept_h5_z: list | dict,
+    kept_s_z: list | dict,
+    kept_sd_same_z: list | dict,
+    kept_sd_opp_z: list | dict,
+    sb_certs: dict[tuple, list | dict],
     sb_splits: dict[tuple, tuple],
     sb_dinic: dict[tuple, np.ndarray],
     prove_sec: float,
     complete: bool = True,
     release_after_pack: bool = False,
+    format_version: int = 2,
 ):
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     tmp_path = out_path + ".tmp.npz"
     comp_mode = zipfile.ZIP_DEFLATED if complete else zipfile.ZIP_STORED
+    fmt_ver = int(format_version) if complete else 2
+    assert fmt_ver in (2, 3), f"Unsupported format_version={fmt_ver}"
 
-    n_h5 = len(kept_h5_z)
-    n_s = len(kept_s_z)
-    n_sds = len(kept_sd_same_z)
-    n_sdo = len(kept_sd_opp_z)
+    def _pool_len(pool) -> int:
+        if isinstance(pool, dict):
+            return int(len(pool["qp"]) + len(pool["p"]))
+        return len(pool)
+
+    n_h5 = _pool_len(kept_h5_z)
+    n_s = _pool_len(kept_s_z)
+    n_sds = _pool_len(kept_sd_same_z)
+    n_sdo = _pool_len(kept_sd_opp_z)
     sb_shapes = sorted(sb_certs.keys())
 
     def _write_arr(zf: zipfile.ZipFile, name: str, arr: np.ndarray):
         with zf.open(name + ".npy", "w", force_zip64=True) as fh:
             np.lib.format.write_array(fh, arr, allow_pickle=False)
 
-    def _pack_and_write(zf: zipfile.ZipFile, prefix: str, zl: list[np.ndarray]):
-        f32, dt64, p64 = pack_z_list_f32(zl, prover.var_scale_np, prover.ncell, prover.ndt)
-        if release_after_pack:
-            zl.clear()
-            gc.collect()
-        _write_arr(zf, f"{prefix}_f32", f32); del f32
-        _write_arr(zf, f"{prefix}_dt", dt64); del dt64
-        _write_arr(zf, f"{prefix}_p", p64); del p64
-        if release_after_pack:
-            gc.collect()
+    def _pack_and_write(zf: zipfile.ZipFile, prefix: str, pool):
+        if fmt_ver == 3:
+            if isinstance(pool, dict):
+                d = pool
+            else:
+                f32, dt64, p64 = pack_z_list_f32(pool, prover.var_scale_np, prover.ncell, prover.ndt)
+                if release_after_pack:
+                    pool.clear(); gc.collect()
+                d = empty_v3_pool(prover.ncell, prover.ndt)
+                d["f32"] = f32; d["dt"] = dt64; d["p"] = p64
+            _write_arr(zf, f"{prefix}_q16", d["q16"])
+            _write_arr(zf, f"{prefix}_qscale", d["qscale"])
+            _write_arr(zf, f"{prefix}_qdt", d["qdt"])
+            _write_arr(zf, f"{prefix}_qp", d["qp"])
+            _write_arr(zf, f"{prefix}_f32", d["f32"])
+            _write_arr(zf, f"{prefix}_dt", d["dt"])
+            _write_arr(zf, f"{prefix}_p", d["p"])
+            if release_after_pack and isinstance(pool, dict):
+                pool.clear(); gc.collect()
+        else:
+            f32, dt64, p64 = pack_z_list_f32(pool, prover.var_scale_np, prover.ncell, prover.ndt)
+            if release_after_pack:
+                pool.clear(); gc.collect()
+            _write_arr(zf, f"{prefix}_f32", f32); del f32
+            _write_arr(zf, f"{prefix}_dt", dt64); del dt64
+            _write_arr(zf, f"{prefix}_p", p64); del p64
+            if release_after_pack:
+                gc.collect()
 
     sb_shapes_ser = []
     n_tree_c = 0
@@ -1239,10 +1935,11 @@ def save_proof_archive(
 
         for si, sh in enumerate(sb_shapes):
             zl = sb_certs[sh]
-            if not zl:
+            m_sh = _pool_len(zl)
+            if m_sh == 0:
                 continue
             sb_shapes_ser.append([list(sh[0]), list(sh[1]), si])
-            n_tree_c += len(zl)
+            n_tree_c += m_sh
             _pack_and_write(zf, f"sb_{si}", zl)
 
         splits_ser = [
@@ -1261,7 +1958,7 @@ def save_proof_archive(
         _write_arr(zf, "dinic_streams", np.concatenate(dinic_chunks) if dinic_chunks else np.zeros((0,), dtype=np.int32))
 
         meta = dict(
-            format_version=2,
+            format_version=fmt_ver,
             complete=bool(complete),
             n=int(n), target=int(target), H5=list(H5), tiles=list(tiles),
             n_orbits=int(n_orbits),
@@ -1280,7 +1977,7 @@ def save_proof_archive(
         _write_arr(zf, "dinic_nodes_json", np.array(json.dumps(dinic_nodes_ser)))
 
     os.replace(tmp_path, out_path)
-    print(f"  [SAVED {'COMPLETE' if complete else 'CKPT'}] {out_path} ({os.path.getsize(out_path)/1e6:.2f} MB)", flush=True)
+    print(f"  [SAVED {'COMPLETE v' + str(fmt_ver) if complete else 'CKPT'}] {out_path} ({os.path.getsize(out_path)/1e6:.2f} MB)", flush=True)
 
 
 def prove_board(
@@ -1297,6 +1994,9 @@ def prove_board(
     tiles_override: tuple[int, ...] | None = None,
     B_t1_override: int | None = None,
     B_t2_override: int | None = None,
+    format_version: int = 3,
+    use_cluster: bool = True,
+    quantize_i16: bool = True,
 ):
     t_start = time.perf_counter()
     H5 = tuple(H_root) if H_root is not None else default_h5(n)
@@ -1341,7 +2041,12 @@ def prove_board(
     kept_sd_opp_z: list = []
     sb_splits: dict[tuple, tuple] = {}
     sb_certs: dict[tuple, list] = defaultdict(list)
+    sb_closed_nodes: dict[tuple, list] = defaultdict(list)
     sb_dinic: dict[tuple, np.ndarray] = {}
+    h5_closed_orbits: np.ndarray = np.zeros(0, dtype=np.int64)
+    s_closed_targets: tuple[np.ndarray, np.ndarray] = (np.zeros((0, K_root), dtype=np.float64), np.zeros((0,), dtype=np.int64))
+    sd_same_targets: tuple[np.ndarray, np.ndarray] = (np.zeros((0, K_root), dtype=np.float64), np.zeros((0,), dtype=np.int64))
+    sd_opp_targets: tuple[np.ndarray, np.ndarray] = (np.zeros((0, K_root), dtype=np.float64), np.zeros((0,), dtype=np.int64))
     rng = np.random.default_rng(7)
     def _pack1(zv: np.ndarray):
         return pack_one_z_f32(zv, prover.var_scale_np, prover.ncell, prover.ndt)
@@ -1369,6 +2074,14 @@ def prove_board(
     WIDE_T1 = ((False, 0.02, 0.005, _sc(50)), (False, 0.004, 0.001, _sc(65)), (False, 0.0008, 0.0002, _sc(80)))
     WIDE_T2 = ((False, 0.02, 0.005, _sc(35)), (False, 0.004, 0.001, _sc(35)),
                (True, 0.05, 0.003, _sc(42)), (True, 0.010, 0.0006, _sc(50)), (True, 0.002, 0.00015, _sc(58)))
+    CLUSTER_T2_COARSE = ((False, 0.02, 0.005, 3.0, _sc(35)), (False, 0.004, 0.001, 5.0, _sc(35)),
+                         (True, 0.05, 0.003, 6.0, _sc(42)), (True, 0.010, 0.0006, 10.0, _sc(50)),
+                         (True, 0.0018, 0.00012, 16.0, _sc(55)))
+    CLUSTER_T2 = ((False, 0.02, 0.005, 3.0, _sc(40)), (False, 0.004, 0.001, 5.0, _sc(40)),
+                  (True, 0.05, 0.003, 6.0, _sc(42)), (True, 0.010, 0.0006, 10.0, _sc(54)),
+                  (True, 0.0015, 0.0001, 16.0, _sc(62)), (True, 0.0003, 0.00002, 22.0, _sc(60)))
+    CLUSTER_T2_WARM = ((True, 0.03, 0.002, 6.0, _sc(40)), (True, 0.006, 0.0004, 12.0, _sc(50)),
+                       (True, 0.001, 0.00006, 18.0, _sc(55)), (True, 0.0002, 0.000015, 24.0, _sc(50)))
     SHARP_T2 = ((False, 0.02, 0.005, _sc(40)), (False, 0.004, 0.001, _sc(42)),
                 (True, 0.05, 0.003, _sc(42)), (True, 0.010, 0.0006, _sc(54)), (True, 0.0015, 0.0001, _sc(62)), (True, 0.0003, 0.00002, _sc(60)))
     T2_WARM_CHILD = ((True, 0.03, 0.002, _sc(40)), (True, 0.006, 0.0004, _sc(50)),
@@ -1403,7 +2116,8 @@ def prove_board(
             for gi in range(8):
                 b32 = torch.minimum(b32, bc32 + torch.matmul(qm32_p[gi], out_sub_T) - torch.matmul(lv32_p[gi], sp_sub_T).abs())
             best_sc[idx_al[m0:m1]] = np.minimum(best_sc[idx_al[m0:m1]], b32.min(dim=0).values.cpu().numpy().astype(np.float64))
-            cci, cmi = torch.nonzero(b32 < float(thr_prover + 0.03), as_tuple=True)
+            scr_thr = float(thr_prover) + torch.clamp(bc32.abs() * 2e-4, min=0.15)
+            cci, cmi = torch.nonzero(b32 < scr_thr, as_tuple=True)
             if len(cci) > 0:
                 for p0 in range(0, len(cci), 262144):
                     cs = cci[p0:p0 + 262144]; ms = cmi[p0:p0 + 262144]
@@ -1508,8 +2222,9 @@ def prove_board(
     z_saved: dict[int, np.ndarray] = {}
 
     if resumed_stage is None:
-        # Stage A1a: Fast T1x1 Wide R_w Bulk Sweep (proven a(49) R_w range [6.0, 4.5, 3.2, 2.2]!):
-        R_sched_t1 = [6.0, 4.5, 3.2, 2.2] if n >= 24 else [6.0, 4.5, 3.2]
+        # Stage A1a: Fast T1x1 Wide R_w Bulk Sweep (stop while kpc is still high so Sharp-Wide T2 takes over!):
+        R_sched_t1 = ([6.5, 5.0] if use_cluster else ([6.0, 4.5, 3.2, 2.2] if n >= 24 else [6.0, 4.5, 3.2]))
+        a1a_min_mult = 15.0 if use_cluster else 3.0
         for R_w in R_sched_t1:
             for rnd in range(1, 60):
                 idx_al = np.flatnonzero(alive)
@@ -1522,35 +2237,48 @@ def prove_board(
                 dt_r = time.perf_counter() - t_r
                 print(f"  [A1a T1-Wide] R_w={R_w:.1f} B={B:4d} kept={kept_r:3d} killed={killed_r:9,d} (kpc={killed_r/max(1,kept_r):6.1f}) "
                       f"-> alive={int(alive.sum()):9,d}/{len(S5):,d} ({dt_r:5.2f}s, {killed_r/dt_r:9.1f} orb/s)", flush=True)
-                if killed_r < int(3.0 * B):
+                if killed_r < int(a1a_min_mult * B):
                     break
 
-        # Stage A1b: Hybrid Analytic Tiled Wide R_w Sweep:
-        R_sched_t2 = [6.0, 4.5, 3.2, 2.2, 1.5, 1.0, 0.6]
+        # Stage A1b: Sharp Tiled Multi-Orbit Ellipsoidal Sweep (SHARP_T2 tau->0.0003 with wide anisotropic curvature R_w!):
+        # Optimizing U(s_0) + R_w^2 Tr(C_reg Q_m) is exact antipodal multi-orbit optimization over 2(K-1)+1 neighborhood points
+        # spanning the intra-(r,c) subspace; running down to tau=0.0003 eliminates the +0.35 smoothing floor that strangled WIDE_T2!
+        R_sched_t2 = [6.5, 5.2, 4.0, 3.0, 2.0, 1.2] if use_cluster else [6.0, 4.5, 3.2, 2.2, 1.5, 1.0, 0.6]
+        t2_plan = SHARP_T2 if use_cluster else WIDE_T2
+        t2_bump = 0.00035 if use_cluster else 0.00045
         r_idx = 0
         for rnd in range(1, 2000):
             idx_al = np.flatnonzero(alive)
-            if len(idx_al) <= B_t2 or r_idx >= len(R_sched_t2):
+            if len(idx_al) <= (max(256, B_t2 // 2) if use_cluster else B_t2) or r_idx >= len(R_sched_t2):
                 break
-            R_w = R_sched_t2[r_idx]; B = min(B_t2, len(idx_al))
+            R_w = R_sched_t2[r_idx]
+            B = min(B_t2, max(256, len(idx_al) // 4)) if (use_cluster and R_w >= 1.5) else min(B_t2, len(idx_al))
             pick = idx_al[rng.choice(len(idx_al), size=B, replace=False)]
             t_r = time.perf_counter()
-            z_out = prover.solve_batch(H5, H5, S5[pick], R_w, WIDE_T2, precision="fp32")
-            kept_r, killed_r = _sweep_h5(z_out, idx_al, dt_bump=0.00045)
+            z_out = prover.solve_batch(H5, H5, S5[pick], R_w, t2_plan, precision="fp32")
+            kept_r, killed_r = _sweep_h5(z_out, idx_al, dt_bump=t2_bump)
             dt_r = time.perf_counter() - t_r
-            print(f"  [A1b T2-Wide Rnd {rnd:3d}] R_w={R_w:.1f} B={B:4d} kept={kept_r:3d} killed={killed_r:9,d} (kpc={killed_r/max(1,kept_r):6.1f}) "
+            kpc = killed_r / max(1, kept_r)
+            tag = "A1b T2-SharpWide" if use_cluster else "A1b T2-Wide"
+            print(f"  [{tag} Rnd {rnd:3d}] R_w={R_w:.1f} B={B:4d} kept={kept_r:4d} killed={killed_r:9,d} (kpc={kpc:6.1f}) "
                   f"-> alive={int(alive.sum()):9,d}/{len(S5):,d} ({dt_r:5.2f}s, {killed_r/dt_r:9.1f} orb/s)", flush=True)
             if ckpt_path and (rnd % 40 == 0):
                 save_proof_archive(ckpt_path, prover, n, target, H5, tiles, len(S5), kept_h5_z, kept_s_z, kept_sd_same_z, kept_sd_opp_z, sb_certs, sb_splits, sb_dinic, time.perf_counter() - t_solve0, complete=False)
-            min_k = 2.5 if R_w >= 4.0 else (1.5 if R_w >= 2.0 else 1.05)
-            if killed_r < int(min_k * B):
-                r_idx += 1
+            if use_cluster:
+                min_kpc = max(1.8, 0.45 * R_w) if R_w >= 4.0 else (1.5 if R_w >= 2.5 else 1.3)
+                if kept_r < int(0.55 * B) or kpc < min_kpc or (R_w >= 4.0 and killed_r < int(1.5 * B)):
+                    r_idx += 1
+            else:
+                min_k = 2.5 if R_w >= 4.0 else (1.5 if R_w >= 2.0 else 1.05)
+                if killed_r < int(min_k * B):
+                    r_idx += 1
 
     if resumed_stage in (None, "a2"):
-        # Stage A2: Sharp Tiled FP32 Sweep (randomly sampled across remaining orbits to avoid intra-batch overlap!):
+        # Stage A2: Sharp Tiled FP32 Sweep on remaining hard tail (with deeper interior margin for neighbor coverage & int16!):
         if int(alive.sum()) > 0:
             t_a2 = time.perf_counter(); n_in = int(alive.sum())
             tried_t2 = np.zeros(len(S5), dtype=bool); rnd = 0
+            a2_stop = float(target) - (0.16 if use_cluster else 0.12)
             while True:
                 idx_al = np.flatnonzero(alive); elig = np.flatnonzero(alive & (~tried_t2))
                 if len(elig) == 0: break
@@ -1560,7 +2288,7 @@ def prove_board(
                 t_r = time.perf_counter()
                 z_out = prover.solve_batch(
                     H5, H5, S5[pick], 0.0, SHARP_T2,
-                    precision="fp32", early_stop_val=float(target) - 0.12,
+                    precision="fp32", early_stop_val=a2_stop,
                 )
                 kept_r, killed_r = _sweep_h5(z_out, idx_al, dt_bump=0.0003)
                 for k_i, oi in enumerate(pick):
@@ -1588,6 +2316,7 @@ def prove_board(
                     _sweep_h5(z_out, idx_al, dt_bump=0.00008)
                 print(f"  [A4 FP64 Polish] tested {len(bord):,d} borderline (<T+{a4_margin:.2f}) -> alive={int(alive.sum()):,d} ({time.perf_counter()-t_a4:.1f}s)", flush=True)
 
+        h5_closed_orbits = np.flatnonzero(~alive)
         print(f"\n[STAGE A DONE] {time.perf_counter()-t_solve0:.2f}s | H5 certs={len(kept_h5_z):,d} | remaining for Stage B={int(alive.sum()):,d}/{len(S5):,d}", flush=True)
         if ckpt_path:
             save_proof_archive(ckpt_path, prover, n, target, H5, tiles, len(S5), kept_h5_z, kept_s_z, kept_sd_same_z, kept_sd_opp_z, sb_certs, sb_splits, sb_dinic, time.perf_counter() - t_solve0, complete=False)
@@ -1622,6 +2351,11 @@ def prove_board(
             qm_p = [qms_o.index_select(1, ip).index_select(2, ip).reshape(C, K2_root).to(torch.float32).contiguous() for ip in pinv_list]
             br_pre.append((lv_p, qm_p, pt_list, sgn_list))
 
+        max_s_p = float(torch.max(S5_32.abs()).item()) if len(S5_32) > 0 else 1.0
+        lv_l1_p = lvs_o.abs().sum(dim=1, keepdim=True).to(torch.float32)
+        qm_l1_p = qms_o.abs().sum(dim=(1, 2)).unsqueeze(1).to(torch.float32)
+        scr_thr_p = float(thr_prover) + 2e-4 * (bc32.abs() + lv_l1_p * max_s_p + qm_l1_p * (max_s_p * max_s_p)) + 1.5
+
         for m0 in range(0, M, M_CHUNK):
             m1 = min(M, m0 + M_CHUNK)
             al_sub = al_global[m0:m1]
@@ -1632,7 +2366,7 @@ def prove_board(
                 b32 = torch.full((C, m1 - m0), 1e9, device="cuda", dtype=torch.float32)
                 for gi in range(len(pt_list)):
                     b32 = torch.minimum(b32, bc32 + torch.matmul(qm_p[gi], out_sub_T) + float(sgn_list[gi]) * torch.matmul(lv_p[gi], sp_sub_T))
-                cci, cmi = torch.nonzero(b32 < float(thr_prover + 0.03), as_tuple=True)
+                cci, cmi = torch.nonzero(b32 < scr_thr_p, as_tuple=True)
                 if len(cci) > 0:
                     for p0 in range(0, len(cci), 262144):
                         cs = cci[p0:p0 + 262144]; ms = cmi[p0:p0 + 262144]
@@ -1724,20 +2458,42 @@ def prove_board(
 
         def _ingest_b0_s(z_cand, dt_b: float = 0.0003):
             open_loc = np.flatnonzero(~(((own_sp >= 0) & (own_sm >= 0)) | ((own_dp >= 0) & (own_dm >= 0))))
-            if len(open_loc) == 0: return
+            if len(open_loc) == 0: return 0, 0
             z_ok, hits_4 = _sweep_pinned_pool(z_cand, rem_b0, open_loc, +1, 0, dt_b, s_specs)
-            if len(z_ok) == 0: return
-            # Only keep certs that cover at least 1 uncovered (open_orbit, branch):
-            used_local = {}
+            if len(z_ok) == 0: return 0, 0
+            # Batch-greedy cert selection over uncovered (branch, orbit) pairs:
+            c_rows = []; b_cols = []
             for bi in range(4):
-                hc, hl = hits_4[bi]
-                ow = owners_4[bi]
-                for ci, li in zip(hc.tolist(), hl.tolist()):
-                    if ow[li] < 0:
-                        if ci not in used_local:
-                            used_local[ci] = len(cand_s_z)
-                            cand_s_z.append(_pack1(z_ok[ci]))
-                        ow[li] = used_local[ci]
+                hc, hl = hits_4[bi]; ow = owners_4[bi]
+                if len(hc) == 0: continue
+                m_unc = ow[hl] < 0
+                if np.any(m_unc):
+                    c_rows.append(hc[m_unc])
+                    b_cols.append(bi * M0 + hl[m_unc])
+            if not c_rows: return 0, 0
+            hr = np.concatenate(c_rows); hcol = np.concatenate(b_cols)
+            uniq_c, inv_c = np.unique(hcol, return_inverse=True)
+            C = len(z_ok); Mc = len(uniq_c)
+            ord_r = np.argsort(hr, kind="mergesort"); hr_s = hr[ord_r]; hc_s = inv_c[ord_r]
+            c_ptr = np.searchsorted(hr_s, np.arange(C + 1))
+            ord_c = np.argsort(inv_c, kind="mergesort"); col_r = hr[ord_c]; col_c = inv_c[ord_c]
+            col_ptr = np.searchsorted(col_c, np.arange(Mc + 1))
+            gains = (c_ptr[1:] - c_ptr[:-1]).astype(np.int64)
+            col_alive = np.ones(Mc, dtype=bool); kept_r = 0; hits_r = 0
+            while True:
+                bi_c = int(np.argmax(gains))
+                if int(gains[bi_c]) <= 0: break
+                cols_hit = hc_s[c_ptr[bi_c]:c_ptr[bi_c + 1]]
+                new_dead = cols_hit[col_alive[cols_hit]]
+                if len(new_dead) == 0: gains[bi_c] = 0; continue
+                col_alive[new_dead] = False
+                for col_i in new_dead.tolist():
+                    gains[col_r[col_ptr[col_i]:col_ptr[col_i + 1]]] -= 1
+                cid = len(cand_s_z); cand_s_z.append(_pack1(z_ok[bi_c]))
+                for enc in uniq_c[new_dead].tolist():
+                    owners_4[enc // M0][enc % M0] = cid
+                kept_r += 1; hits_r += len(new_dead)
+            return kept_r, hits_r
 
         # If resuming with existing kept_s_z, sweep them first:
         if kept_s_z:
@@ -1745,7 +2501,24 @@ def prove_board(
                 _ingest_b0_s(np.stack(kept_s_z[s0:s0 + 512], axis=0), dt_b=0.0)
             kept_s_z = []
 
+        # Pass 0: Wide-curvature SHARP_T2 ellipsoidal sweep on large open pinned S pools before single-orbit cleanup:
+        if use_cluster and M0 >= 128:
+            for sign_s, cond_fn in [(+1.0, lambda: own_sp < 0), (-1.0, lambda: (own_sp >= 0) & (own_sm < 0))]:
+                for R_w in (2.8, 1.4):
+                    for _ in range(20):
+                        open_m = ~(((own_sp >= 0) & (own_sm >= 0)) | ((own_dp >= 0) & (own_dm >= 0)))
+                        elig = np.flatnonzero(open_m & cond_fn())
+                        if len(elig) < 128: break
+                        B = min(B_t2, max(128, len(elig) // 4))
+                        pick_loc = elig[rng.choice(len(elig), size=B, replace=False)] if len(elig) > B else elig
+                        sub_i = rem_b0[pick_loc]
+                        z_c = prover.solve_batch(H5, H5, float(sign_s) * S5[sub_i], R_w, SHARP_T2, precision="fp32", pin_s=+1)
+                        kr, hr_n = _ingest_b0_s(z_c)
+                        if kr < int(0.45 * B) or hr_n < int(2.2 * max(1, kr)):
+                            break
+
         # Pass 1: solve pin_s=+1 on +S5 for orbits still needing S=+1 (NO premature high-tau early-abandon!):
+        b0_stop = float(target) - (0.16 if use_cluster else 0.14)
         tried_p = np.zeros(M0, dtype=bool)
         while True:
             open_m = ~(((own_sp >= 0) & (own_sm >= 0)) | ((own_dp >= 0) & (own_dm >= 0)))
@@ -1758,7 +2531,7 @@ def prove_board(
             z_in = np.stack([z_saved[int(oi)] for oi in sub_i], axis=0) if all(int(oi) in z_saved for oi in sub_i) else None
             z_c = prover.solve_batch(H5, H5, S5[sub_i], 0.0, T2_WARM_CHILD if z_in is not None else T2_COLD,
                                      precision="fp32", z_init_np=z_in, pin_s=+1,
-                                     early_stop_val=float(target) - 0.10)
+                                     early_stop_val=b0_stop)
             _ingest_b0_s(z_c)
 
         # Pass 2: solve pin_s=+1 on -S5 ONLY for orbits that already closed S=+1 and still need S=-1!
@@ -1774,16 +2547,25 @@ def prove_board(
             z_in = flip_color_z(np.stack([z_saved[int(oi)] for oi in sub_i], axis=0), prover.ncell) if all(int(oi) in z_saved for oi in sub_i) else None
             z_c = prover.solve_batch(H5, H5, -S5[sub_i], 0.0, T2_WARM_CHILD if z_in is not None else T2_COLD,
                                      precision="fp32", z_init_np=z_in, pin_s=+1,
-                                     early_stop_val=float(target) - 0.10)
+                                     early_stop_val=b0_stop)
             _ingest_b0_s(z_c)
 
         closed_s_loc = np.flatnonzero(((own_sp >= 0) & (own_sm >= 0)) | ((own_dp >= 0) & (own_dm >= 0)))
         used_s_ids = set()
+        s_tgt_rows = []
+        s_tgt_br = []
         for li in closed_s_loc.tolist():
+            oi = int(rem_b0[li])
             if own_sp[li] >= 0 and own_sm[li] >= 0:
                 used_s_ids.add(int(own_sp[li])); used_s_ids.add(int(own_sm[li]))
+                s_tgt_rows.append(S5[oi]); s_tgt_br.append(0)
+                s_tgt_rows.append(S5[oi]); s_tgt_br.append(1)
             else:
                 used_s_ids.add(int(own_dp[li])); used_s_ids.add(int(own_dm[li]))
+                s_tgt_rows.append(S5[oi]); s_tgt_br.append(2)
+                s_tgt_rows.append(S5[oi]); s_tgt_br.append(3)
+        if s_tgt_rows:
+            s_closed_targets = (np.stack(s_tgt_rows, axis=0), np.array(s_tgt_br, dtype=np.int64))
         kept_s_z = [cand_s_z[ci] for ci in sorted(used_s_ids)]
         del cand_s_z; gc.collect()
         alive[rem_b0[closed_s_loc]] = False
@@ -1816,15 +2598,39 @@ def prove_board(
                     open_loc = np.flatnonzero((own_pp >= 0) & (own_mm >= 0) & ((own_pm < 0) | (own_mp < 0)))
                     z_ok, hits_2 = _sweep_pinned_pool(z_cand, rem_b0b, open_loc, +1, -1, dt_b, opp_specs)
                     owners_2 = [own_pm, own_mp]; pool = cand_opp_z
-                if len(z_ok) == 0: return
-                used_loc = {}
+                if len(z_ok) == 0: return 0, 0
+                c_rows = []; b_cols = []
                 for bi in range(2):
                     hc, hl = hits_2[bi]; ow = owners_2[bi]
-                    for ci, li in zip(hc.tolist(), hl.tolist()):
-                        if ow[li] < 0:
-                            if ci not in used_loc:
-                                used_loc[ci] = len(pool); pool.append(_pack1(z_ok[ci]))
-                            ow[li] = used_loc[ci]
+                    if len(hc) == 0: continue
+                    m_unc = ow[hl] < 0
+                    if np.any(m_unc):
+                        c_rows.append(hc[m_unc])
+                        b_cols.append(bi * M0b + hl[m_unc])
+                if not c_rows: return 0, 0
+                hr = np.concatenate(c_rows); hcol = np.concatenate(b_cols)
+                uniq_c, inv_c = np.unique(hcol, return_inverse=True)
+                C = len(z_ok); Mc = len(uniq_c)
+                ord_r = np.argsort(hr, kind="mergesort"); hr_s = hr[ord_r]; hc_s = inv_c[ord_r]
+                c_ptr = np.searchsorted(hr_s, np.arange(C + 1))
+                ord_c = np.argsort(inv_c, kind="mergesort"); col_r = hr[ord_c]; col_c = inv_c[ord_c]
+                col_ptr = np.searchsorted(col_c, np.arange(Mc + 1))
+                gains = (c_ptr[1:] - c_ptr[:-1]).astype(np.int64)
+                col_alive = np.ones(Mc, dtype=bool); kept_r = 0; hits_r = 0
+                while True:
+                    bi_c = int(np.argmax(gains))
+                    if int(gains[bi_c]) <= 0: break
+                    cols_hit = hc_s[c_ptr[bi_c]:c_ptr[bi_c + 1]]
+                    new_dead = cols_hit[col_alive[cols_hit]]
+                    if len(new_dead) == 0: gains[bi_c] = 0; continue
+                    col_alive[new_dead] = False
+                    for col_i in new_dead.tolist():
+                        gains[col_r[col_ptr[col_i]:col_ptr[col_i + 1]]] -= 1
+                    cid = len(pool); pool.append(_pack1(z_ok[bi_c]))
+                    for enc in uniq_c[new_dead].tolist():
+                        owners_2[enc // M0b][enc % M0b] = cid
+                    kept_r += 1; hits_r += len(new_dead)
+                return kept_r, hits_r
 
             if kept_sd_same_z:
                 for s0 in range(0, len(kept_sd_same_z), 512): _ingest_sd(np.stack(kept_sd_same_z[s0:s0 + 512], axis=0), True, dt_b=0.0)
@@ -1835,6 +2641,18 @@ def prove_board(
 
             # Solve (+1,+1) on +S5, then on -S5 for those needing (-1,-1):
             for sign_s, req_fn in [(+1, lambda: own_pp < 0), (-1, lambda: (own_pp >= 0) & (own_mm < 0))]:
+                if use_cluster and M0b >= 128:
+                    for R_w in (2.8, 1.4):
+                        for _ in range(20):
+                            elig = np.flatnonzero(req_fn())
+                            if len(elig) < 128: break
+                            B = min(B_t2, max(128, len(elig) // 4))
+                            pick_loc = elig[rng.choice(len(elig), size=B, replace=False)] if len(elig) > B else elig
+                            sub_i = rem_b0b[pick_loc]
+                            z_c = prover.solve_batch(H5, H5, float(sign_s) * S5[sub_i], R_w, SHARP_T2, precision="fp32", pin_s=+1, pin_d=+1)
+                            kr, hr_n = _ingest_sd(z_c, True)
+                            if kr < int(0.45 * B) or hr_n < int(2.2 * max(1, kr)):
+                                break
                 tr_m = np.zeros(M0b, dtype=bool)
                 while True:
                     elig = np.flatnonzero(req_fn() & (~tr_m))
@@ -1848,12 +2666,24 @@ def prove_board(
                         z_in = z_raw if sign_s > 0 else flip_color_z(z_raw, prover.ncell)
                     z_c = prover.solve_batch(H5, H5, float(sign_s) * S5[sub_i], 0.0, T2_WARM_CHILD if z_in is not None else T2_COLD,
                                              precision="fp32", z_init_np=z_in, pin_s=+1, pin_d=+1,
-                                             early_stop_val=float(target) - 0.10)
+                                             early_stop_val=b0_stop)
                     _ingest_sd(z_c, True)
 
             # Solve (+1,-1) ONLY on orbits where both (+1,+1) and (-1,-1) closed:
             for sign_s, req_fn in [(+1, lambda: (own_pp >= 0) & (own_mm >= 0) & (own_pm < 0)),
                                    (-1, lambda: (own_pp >= 0) & (own_mm >= 0) & (own_pm >= 0) & (own_mp < 0))]:
+                if use_cluster and M0b >= 128:
+                    for R_w in (2.8, 1.4):
+                        for _ in range(20):
+                            elig = np.flatnonzero(req_fn())
+                            if len(elig) < 128: break
+                            B = min(B_t2, max(128, len(elig) // 4))
+                            pick_loc = elig[rng.choice(len(elig), size=B, replace=False)] if len(elig) > B else elig
+                            sub_i = rem_b0b[pick_loc]
+                            z_c = prover.solve_batch(H5, H5, float(sign_s) * S5[sub_i], R_w, SHARP_T2, precision="fp32", pin_s=+1, pin_d=-1)
+                            kr, hr_n = _ingest_sd(z_c, False)
+                            if kr < int(0.45 * B) or hr_n < int(2.2 * max(1, kr)):
+                                break
                 tr_m = np.zeros(M0b, dtype=bool)
                 while True:
                     elig = np.flatnonzero(req_fn() & (~tr_m))
@@ -1867,10 +2697,16 @@ def prove_board(
                         z_in = z_raw if sign_s > 0 else flip_color_z(z_raw, prover.ncell)
                     z_c = prover.solve_batch(H5, H5, float(sign_s) * S5[sub_i], 0.0, T2_WARM_CHILD if z_in is not None else T2_COLD,
                                              precision="fp32", z_init_np=z_in, pin_s=+1, pin_d=-1,
-                                             early_stop_val=float(target) - 0.10)
+                                             early_stop_val=b0_stop)
                     _ingest_sd(z_c, False)
 
             closed_sd_loc = np.flatnonzero((own_pp >= 0) & (own_mm >= 0) & (own_pm >= 0) & (own_mp >= 0))
+            if len(closed_sd_loc) > 0:
+                S_cl_sd = S5[rem_b0b[closed_sd_loc]]
+                sd_t_rows = np.concatenate([S_cl_sd, S_cl_sd], axis=0)
+                sd_t_br = np.concatenate([np.zeros(len(closed_sd_loc), dtype=np.int64), np.ones(len(closed_sd_loc), dtype=np.int64)])
+                sd_same_targets = (sd_t_rows, sd_t_br)
+                sd_opp_targets = (sd_t_rows.copy(), sd_t_br.copy())
             u_same = sorted({int(own_pp[li]) for li in closed_sd_loc.tolist()} | {int(own_mm[li]) for li in closed_sd_loc.tolist()})
             u_opp = sorted({int(own_pm[li]) for li in closed_sd_loc.tolist()} | {int(own_mp[li]) for li in closed_sd_loc.tolist()})
             kept_sd_same_z = [cand_same_z[ci] for ci in u_same]
@@ -1943,7 +2779,7 @@ def prove_board(
                         if pz is not None and ch == cch:
                             child_init_z[cch] = pz
 
-            # Try fast C++ Dinic exact-flow FIRST on monochromatic nodes or when all non-monochromatic blocks have w <= 3:
+            # Tier 1: Try accelerated C++ exact-flow FIRST on monochromatic nodes and low-uncertainty Stage-B1 nodes!
             dinic_closed = 0
             if dinic_lib is not None and mono_dinic:
                 d_mono = solve_dinic_batch(dinic_lib, n, target, mono_dinic, max_nodes=50000, n_threads=cpu_threads)
@@ -1951,13 +2787,16 @@ def prove_board(
                     sb_dinic[nd] = stream; sb_proved.add(nd); dinic_closed += 1
                 mono_left = [nd for nd in mono_dinic if nd not in sb_proved]
                 assert not mono_left, f"Monochromatic node(s) NOT excluded by exact flow (possible witness!): {mono_left[:3]}"
-            if dinic_lib is not None and depth >= 4:
-                dinic_cands = [
-                    nd for grp in next_by_sh.values() for nd in grp
-                    if all(w <= 3 or u == 0 or u == w for w, u in zip(nd[0] + nd[1], nd[2] + nd[3]))
-                ]
+            if dinic_lib is not None and depth >= 2:
+                dinic_cands = []
+                for grp in next_by_sh.values():
+                    for nd in grp:
+                        q_ws = [w for w, u in zip(nd[0] + nd[1], nd[2] + nd[3]) if 0 < u < w]
+                        n_q = sum(q_ws)
+                        if (n_q <= 12) or (depth >= 3 and n_q <= 16) or (depth >= 4 and n_q <= 20) or (depth >= 5 and len(grp) <= 64):
+                            dinic_cands.append(nd)
                 if dinic_cands:
-                    mn = 2000 if depth <= 6 else (10000 if depth <= 12 else 50000)
+                    mn = 300 if depth <= 2 else (800 if depth == 3 else (2000 if depth <= 5 else (8000 if depth <= 8 else 30000)))
                     d_res = solve_dinic_batch(dinic_lib, n, target, dinic_cands, max_nodes=mn, n_threads=cpu_threads)
                     for nd, stream in d_res.items():
                         sb_dinic[nd] = stream; sb_proved.add(nd); dinic_closed += 1
@@ -1987,7 +2826,7 @@ def prove_board(
                     nonlocal c_d
                     z_adj, bcs, lvs, qms, val = prover.audit_batch_gpu_fp64(Hr_s, Hc_s, z_cand, dt_bump=dt_b)
                     ok_i = torch.nonzero(val, as_tuple=False).squeeze(1)
-                    if len(ok_i) == 0: return
+                    if len(ok_i) == 0: return 0, 0
                     bcs_o = bcs.index_select(0, ok_i); lvs_o = lvs.index_select(0, ok_i); qms_o = qms.index_select(0, ok_i)
                     al_t = torch.tensor(idx_al, device="cuda", dtype=torch.long)
                     C = len(ok_i); Nal = len(idx_al)
@@ -2006,7 +2845,8 @@ def prove_board(
                         for gi in range(len(syms)):
                             b32 = torch.minimum(b32, bc32 + torch.matmul(qm32_p[gi], out_sub_T) - torch.matmul(lv32_p[gi], sp_sub_T).abs())
                         best_g[idx_al[m0:m1]] = np.minimum(best_g[idx_al[m0:m1]], b32.min(dim=0).values.cpu().numpy().astype(np.float64))
-                        cci, cmi = torch.nonzero(b32 < float(thr_prover + 0.02), as_tuple=True)
+                        scr_thr = float(thr_prover) + torch.clamp(bc32.abs() * 2e-4, min=0.15)
+                        cci, cmi = torch.nonzero(b32 < scr_thr, as_tuple=True)
                         if len(cci) > 0:
                             for p0 in range(0, len(cci), 262144):
                                 cs = cci[p0:p0 + 262144]; ms = cmi[p0:p0 + 262144]
@@ -2020,7 +2860,7 @@ def prove_board(
                                 if bool(cf.any()):
                                     hits_r.append(cs[cf].cpu().numpy())
                                     hits_c.append(ms[cf].cpu().numpy() + m0)
-                    if not hits_r: return
+                    if not hits_r: return 0, 0
                     hr = np.concatenate(hits_r); hc = np.concatenate(hits_c)
                     uniq_c, inv_c = np.unique(hc, return_inverse=True)
                     Mc = len(uniq_c)
@@ -2031,6 +2871,7 @@ def prove_board(
                     gains = (c_ptr[1:] - c_ptr[:-1]).astype(np.int64)
                     col_alive = np.ones(Mc, dtype=bool)
                     ok_np = ok_i.cpu().numpy()
+                    kept_r = 0; killed_r = 0
                     while True:
                         bi = int(np.argmax(gains))
                         if int(gains[bi]) <= 0: break
@@ -2041,8 +2882,24 @@ def prove_board(
                         for col_i in new_dead.tolist():
                             gains[col_r[col_ptr[col_i]:col_ptr[col_i + 1]]] -= 1
                         sb_certs[(Hr_s, Hc_s)].append(_pack1(z_adj[int(ok_np[bi])])); c_d += 1
+                        kept_r += 1; killed_r += len(new_dead)
                     al_g[idx_al[uniq_c[~col_alive]]] = False
+                    return kept_r, killed_r
 
+                # Wide-curvature SHARP_T2 ellipsoidal sweep ONLY on large Stage-B1 shapes (M >= 512) with width-appropriate R_w:
+                if use_cluster and M >= 512:
+                    for R_w in (1.6,):
+                        for _ in range(15):
+                            idx_al = np.flatnonzero(al_g)
+                            if len(idx_al) < 512: break
+                            B = min(B_t2, max(128, len(idx_al) // 4))
+                            pick = idx_al[rng.choice(len(idx_al), size=B, replace=False)] if len(idx_al) > B else idx_al
+                            z_c = prover.solve_batch(Hr_s, Hc_s, C_sp[pick], R_w, SHARP_T2, precision="fp32")
+                            kr, kl = _sweep_grp(z_c, idx_al, 0.0003)
+                            if kr < int(0.45 * B) or kl < int(2.2 * max(1, kr)):
+                                break
+
+                b1_stop = float(target) - (0.15 if use_cluster else 0.14)
                 warm_mask = np.array([nd in child_init_z for nd in grp], dtype=bool)
                 for is_warm in (True, False):
                     while True:
@@ -2057,7 +2914,7 @@ def prove_board(
                             Hr_s, Hc_s, C_sp[pick], 0.0,
                             T2_WARM_CHILD if is_warm else T2_COLD,
                             precision="fp32", z_init_np=z_in,
-                            early_stop_val=float(target) - 0.10,
+                            early_stop_val=b1_stop,
                         )
                         _sweep_grp(z_c, idx_al, 0.0003)
                         for k_i, gi_idx in enumerate(pick):
@@ -2078,6 +2935,7 @@ def prove_board(
                 for gi_idx, ch_nd in enumerate(grp):
                     if not al_g[gi_idx]:
                         sb_proved.add(ch_nd); cl_d += 1
+                        sb_closed_nodes[(Hr_s, Hc_s)].append(ch_nd)
                     else:
                         next_frontier.append(ch_nd)
                         if gi_idx in z_g_saved:
@@ -2096,22 +2954,126 @@ def prove_board(
         alive[rem_idx] = False
         print(f"  [Stage B1 DONE] Closed all {len(rem_idx):,d} tree roots in {time.perf_counter()-t_sb:.1f}s!", flush=True)
 
+    # Global greedy set-cover pruning + exact GPU-FP64-verified INT16 quantization (when format_version == 3):
+    v3_h5 = kept_h5_z
+    v3_s = kept_s_z
+    v3_sds = kept_sd_same_z
+    v3_sdo = kept_sd_opp_z
+    v3_sb: dict = sb_certs
+    if format_version == 3 and resumed_stage is None:
+        t_pq = time.perf_counter()
+        do_q16 = bool(quantize_i16)
+        tot_orig = 0; tot_pruned = 0; tot_q16 = 0; tot_f32 = 0
+
+        # 1) H5 root pool:
+        if len(kept_h5_z) > 0 and len(h5_closed_orbits) > 0:
+            v3_h5, st_h5 = prune_and_quantize_pool_v3(
+                prover, H5, H5, kept_h5_z, S5[h5_closed_orbits],
+                np.zeros(len(h5_closed_orbits), dtype=np.int64),
+                [(G16_inv_t, G16_t, None)], 0, 0, thr_prover, use_abs_lin=True, quantize_i16=do_q16,
+            )
+            tot_orig += st_h5[0]; tot_pruned += st_h5[1]; tot_q16 += st_h5[2]; tot_f32 += st_h5[3]
+            print(f"  [PRUNE+Q16 H5] {st_h5[0]:,d} -> {st_h5[1]:,d} certs (q16={st_h5[2]:,d}, f32_fb={st_h5[3]:,d})", flush=True)
+        else:
+            v3_h5 = empty_v3_pool(prover.ncell, prover.ndt)
+
+        # 2) S_{n-1}/D_{n-1} pinned pool:
+        s_specs_pq = [
+            (GS_inv_t, GS_t, [+1.0] * 4),
+            (GS_inv_t, GS_t, [-1.0] * 4),
+            (GSWAP_inv_t, GSWAP_t, [+1.0] * 4),
+            (GSWAP_inv_t, GSWAP_t, [-1.0] * 4),
+        ]
+        if len(kept_s_z) > 0 and len(s_closed_targets[0]) > 0:
+            v3_s, st_s = prune_and_quantize_pool_v3(
+                prover, H5, H5, kept_s_z, s_closed_targets[0], s_closed_targets[1],
+                s_specs_pq, +1, 0, thr_prover, use_abs_lin=False, quantize_i16=do_q16,
+            )
+            tot_orig += st_s[0]; tot_pruned += st_s[1]; tot_q16 += st_s[2]; tot_f32 += st_s[3]
+            print(f"  [PRUNE+Q16 S ] {st_s[0]:,d} -> {st_s[1]:,d} certs (q16={st_s[2]:,d}, f32_fb={st_s[3]:,d})", flush=True)
+        else:
+            v3_s = empty_v3_pool(prover.ncell, prover.ndt)
+
+        # 3) (S_{n-1}, D_{n-1}) pinned pools:
+        same_specs_pq = [(G16_inv_t, G16_t, [+1.0] * 8), (G16_inv_t, G16_t, [-1.0] * 8)]
+        opp_specs_pq = [
+            (GS_inv_t + GSWAP_inv_t, GS_t + GSWAP_t, [+1.0] * 4 + [-1.0] * 4),
+            (GS_inv_t + GSWAP_inv_t, GS_t + GSWAP_t, [-1.0] * 4 + [+1.0] * 4),
+        ]
+        if len(kept_sd_same_z) > 0 and len(sd_same_targets[0]) > 0:
+            v3_sds, st_ss = prune_and_quantize_pool_v3(
+                prover, H5, H5, kept_sd_same_z, sd_same_targets[0], sd_same_targets[1],
+                same_specs_pq, +1, +1, thr_prover, use_abs_lin=False, quantize_i16=do_q16,
+            )
+            tot_orig += st_ss[0]; tot_pruned += st_ss[1]; tot_q16 += st_ss[2]; tot_f32 += st_ss[3]
+            print(f"  [PRUNE+Q16 SD=] {st_ss[0]:,d} -> {st_ss[1]:,d} certs (q16={st_ss[2]:,d}, f32_fb={st_ss[3]:,d})", flush=True)
+        else:
+            v3_sds = empty_v3_pool(prover.ncell, prover.ndt)
+        if len(kept_sd_opp_z) > 0 and len(sd_opp_targets[0]) > 0:
+            v3_sdo, st_so = prune_and_quantize_pool_v3(
+                prover, H5, H5, kept_sd_opp_z, sd_opp_targets[0], sd_opp_targets[1],
+                opp_specs_pq, +1, -1, thr_prover, use_abs_lin=False, quantize_i16=do_q16,
+            )
+            tot_orig += st_so[0]; tot_pruned += st_so[1]; tot_q16 += st_so[2]; tot_f32 += st_so[3]
+            print(f"  [PRUNE+Q16 SD!] {st_so[0]:,d} -> {st_so[1]:,d} certs (q16={st_so[2]:,d}, f32_fb={st_so[3]:,d})", flush=True)
+        else:
+            v3_sdo = empty_v3_pool(prover.ncell, prover.ndt)
+
+        # 4) Stage-B1 tree shapes:
+        v3_sb = {}
+        sb_orig = 0; sb_pruned = 0; sb_q16 = 0; sb_f32 = 0
+        for sh in sorted(sb_certs.keys()):
+            zl = sb_certs[sh]
+            nodes_sh = sb_closed_nodes.get(sh, [])
+            if not zl or not nodes_sh:
+                continue
+            Hr_s, Hc_s = sh
+            S_sh = np.stack([pops_to_spin(Hr_s, Hc_s, pr, pc) for _, _, pr, pc in nodes_sh], axis=0)
+            syms = shape_sym_perms(Hr_s, Hc_s)
+            sym_pt = [torch.tensor(p, device="cuda", dtype=torch.long) for p in syms]
+            sym_inv_pt = [torch.tensor(inv_perm(p), device="cuda", dtype=torch.long) for p in syms]
+            d_sh, st_sh = prune_and_quantize_pool_v3(
+                prover, Hr_s, Hc_s, zl, S_sh, np.zeros(len(S_sh), dtype=np.int64),
+                [(sym_inv_pt, sym_pt, None)], 0, 0, thr_prover, use_abs_lin=True, quantize_i16=do_q16,
+            )
+            v3_sb[sh] = d_sh
+            sb_orig += st_sh[0]; sb_pruned += st_sh[1]; sb_q16 += st_sh[2]; sb_f32 += st_sh[3]
+        tot_orig += sb_orig; tot_pruned += sb_pruned; tot_q16 += sb_q16; tot_f32 += sb_f32
+        if sb_orig > 0:
+            print(f"  [PRUNE+Q16 SB] {sb_orig:,d} -> {sb_pruned:,d} tree certs across {len(v3_sb)} shapes (q16={sb_q16:,d}, f32_fb={sb_f32:,d})", flush=True)
+        print(f"  [PRUNE+Q16 TOTAL] {tot_orig:,d} -> {tot_pruned:,d} certs ({100.0*tot_q16/max(1,tot_pruned):.1f}% int16, {tot_f32:,d} fp32 fallback) in {time.perf_counter()-t_pq:.2f}s", flush=True)
+
     t_solve = time.perf_counter() - t_solve0
-    n_s_c = len(kept_s_z); n_sd_c = len(kept_sd_same_z) + len(kept_sd_opp_z)
-    n_sb_c = sum(len(v) for v in sb_certs.values()); n_din = len(sb_dinic)
-    tot_certs = len(kept_h5_z) + n_s_c + n_sd_c + n_sb_c
+    def _cnt(x): return (len(x["qp"]) + len(x["p"])) if isinstance(x, dict) else len(x)
+    n_h5_c = _cnt(v3_h5); n_s_c = _cnt(v3_s); n_sd_c = _cnt(v3_sds) + _cnt(v3_sdo)
+    n_sb_c = sum(_cnt(v) for v in v3_sb.values()); n_din = len(sb_dinic)
+    tot_certs = n_h5_c + n_s_c + n_sd_c + n_sb_c
     print(f"\n[GPU PROVE DONE] {t_solve:.2f}s ({t_solve/60.0:.2f} min) | alive={int(alive.sum())}/{len(S5):,d} | "
-          f"certs={tot_certs:,d} (H5={len(kept_h5_z):,d}, S={n_s_c:,d}, SD={n_sd_c:,d}, Tree={n_sb_c:,d}) + {n_din:,d} Dinic!", flush=True)
+          f"certs={tot_certs:,d} (H5={n_h5_c:,d}, S={n_s_c:,d}, SD={n_sd_c:,d}, Tree={n_sb_c:,d}) + {n_din:,d} Dinic!", flush=True)
     assert int(alive.sum()) == 0
 
     # Save complete archive BEFORE C++ verify so nothing is ever lost!
     if out_npz:
-        do_release = not (verify_so and os.path.exists(verify_so))
-        save_proof_archive(out_npz, prover, n, target, H5, tiles, len(S5), kept_h5_z, kept_s_z, kept_sd_same_z, kept_sd_opp_z, sb_certs, sb_splits, sb_dinic, t_solve, complete=True, release_after_pack=do_release)
+        do_release = True
+        save_proof_archive(
+            out_npz, prover, n, target, H5, tiles, len(S5),
+            v3_h5, v3_s, v3_sds, v3_sdo, v3_sb, sb_splits, sb_dinic,
+            t_solve, complete=True, release_after_pack=do_release, format_version=format_version,
+        )
 
     # =========================================================================
-    # INDEPENDENT PURE-CPU C++ ZERO-TRUST VERIFICATION (via libpq_verify.so + liba49_exact_flow.so)!
+    # INDEPENDENT PURE-CPU C++ ZERO-TRUST VERIFICATION (via verifier/verify_pq.py on saved archive)!
     # =========================================================================
+    if verify_so and os.path.exists(verify_so) and out_npz and os.path.exists(out_npz):
+        import sys as _sys
+        _ver_dir = os.path.dirname(os.path.abspath(verify_so))
+        if _ver_dir not in _sys.path:
+            _sys.path.insert(0, _ver_dir)
+        import verify_pq as _vpq
+        rec = _vpq.verify_archive(out_npz, verify_so, dinic_so, threads=cpu_threads, lower_bounds_txt=None)
+        assert rec["status"] == "VERIFIED_ZERO_TRUST" and rec["orbits_alive"] == 0
+        return rec
+
     if verify_so and os.path.exists(verify_so):
         t_v = time.perf_counter()
         vlib = ctypes.CDLL(verify_so)
@@ -2309,9 +3271,18 @@ def main():
     ap.add_argument("--dinic-so", type=str, default=os.path.join(repo_root, "verifier", "libexact_flow.so"))
     ap.add_argument("--cpu-threads", type=int, default=8)
     ap.add_argument("--H-root", type=str, default=None, help="Comma-separated palindromic root partition, e.g. 6,6,6,6")
+    ap.add_argument("--format-version", type=int, choices=(2, 3), default=3, help="Archive format version (3=int16+fp32-fallback, 2=legacy fp32)")
+    ap.add_argument("--no-cluster", action="store_true", help="Disable multi-orbit cluster L-BFGS (for A/B benchmarking)")
+    ap.add_argument("--no-quantize", action="store_true", help="Disable int16 quantization in v3 archives")
     args = ap.parse_args()
     h_root = tuple(int(x) for x in args.H_root.split(",")) if args.H_root else None
-    prove_board(args.n, args.target, args.out_npz, args.verify_so, args.dinic_so, args.cpu_threads, args.ckpt_path, args.resume_ckpt, h_root)
+    prove_board(
+        args.n, args.target, args.out_npz, args.verify_so, args.dinic_so,
+        args.cpu_threads, args.ckpt_path, args.resume_ckpt, h_root,
+        format_version=args.format_version,
+        use_cluster=not args.no_cluster,
+        quantize_i16=not args.no_quantize,
+    )
 
 
 if __name__ == "__main__":

@@ -62,6 +62,7 @@ struct FlowNet {
     std::vector<int> cur;
     std::vector<int> level;
     std::vector<int> q;
+    std::vector<int64_t> div_buf;
     std::vector<Edge> edges;
 
     void init(int n, int s, int t, int est_edges) {
@@ -92,6 +93,7 @@ struct FlowNet {
         q[qt++] = src;
         while (qh < qt) {
             int u = q[qh++];
+            if (level[snk] >= 0 && level[u] >= level[snk]) break;
             int lv_next = level[u] + 1;
             for (int ei = head[u]; ei != -1; ei = edges[ei].next) {
                 const Edge& e = edges[ei];
@@ -104,21 +106,25 @@ struct FlowNet {
         return level[snk] >= 0;
     }
 
-    int64_t dfs(int u, int64_t pushed) {
-        if (pushed == 0 || u == snk) return pushed;
-        int lv_want = level[u] + 1;
+    int64_t dfs(int u, int64_t rem) {
+        if (u == snk || rem == 0) return rem;
+        int64_t pushed_total = 0;
+        const int lv_want = level[u] + 1;
         for (int& ei = cur[u]; ei != -1; ei = edges[ei].next) {
             Edge& e = edges[ei];
             if (e.cap > 0 && level[e.to] == lv_want) {
-                int64_t tr = dfs(e.to, std::min(pushed, e.cap));
+                int64_t tr = dfs(e.to, std::min(rem, e.cap));
                 if (tr > 0) {
                     e.cap -= tr;
                     edges[ei ^ 1].cap += tr;
-                    return tr;
+                    pushed_total += tr;
+                    rem -= tr;
+                    if (rem == 0) return pushed_total;
                 }
             }
         }
-        return 0;
+        if (pushed_total == 0) level[u] = -1;
+        return pushed_total;
     }
 
     int64_t max_flow() {
@@ -133,9 +139,10 @@ struct FlowNet {
     }
 
     // Independent zero-trust flow feasibility verification (does NOT trust Dinic):
-    bool verify_feasible_flow(int64_t claimed_flow) const {
+    bool verify_feasible_flow(int64_t claimed_flow) {
         if (claimed_flow < 0) return false;
-        std::vector<int64_t> div(n_nodes, 0);
+        div_buf.assign(n_nodes, 0);
+        int64_t* div = div_buf.data();
         const int ne = (int)edges.size();
         if ((ne & 1) != 0) return false;
         for (int ei = 0; ei < ne; ei += 2) {
@@ -210,16 +217,22 @@ struct LeafResult {
 struct EvalWork {
     FlowNet net;
     std::vector<std::pair<int, int>> W_cells, B_cells;
+    std::vector<std::pair<int, int>> W_qcells, B_qcells;
+    std::vector<int64_t> field;
     std::vector<uint8_t> vis, in_src, in_snk, on_st;
     std::vector<int> dfn, low, comp, st;
     struct Frame { int u; int ei; };
     std::vector<Frame> call_st;
 };
 
-// Build exact weighted-cut network, run Dinic, verify flow independently, and optionally
-// run exact Picard-Queyranne residual-group exclusion.
-// rows[y], cols[x] in {0 (Black), 1 (White), 2 ('?')}.
-LeafResult eval_leaf_exact(
+// Fast exact zero-trust directed-cut solver (pure 64-bit integer with independent flow verification!):
+//   - When NO '?' lines exist: splits into two independent parity bipartite networks of <= 2n vertices each
+//     (zero cell vertices!).
+//   - When '?' lines exist: eliminates cell vertices for all cells whose row & col are both fixed,
+//     creating cell vertices ONLY for cells touching a '?' row or '?' col.
+// Sets res.score, res.slack, res.nw, res.nb, optional cut diagnostics, and returns true if finalized
+// (error, slack < 0, or !allow_resgrp). Returns false only when slack >= 0 && allow_resgrp (need resgrp).
+bool eval_leaf_fast_cut(
     int n,
     const uint8_t* rows,
     const uint8_t* cols,
@@ -227,13 +240,327 @@ LeafResult eval_leaf_exact(
     int64_t q,
     int target,
     bool allow_resgrp,
-    int max_bt_nodes = 200000,
-    bool want_cut_diagnostics = false,
-    EvalWork* work_ptr = nullptr
+    bool want_cut_diagnostics,
+    EvalWork& wk,
+    LeafResult& res
 ) {
-    EvalWork local_work;
-    EvalWork& wk = work_ptr ? *work_ptr : local_work;
+    int rw_cnt = 0, rb_cnt = 0, cw_cnt = 0, cb_cnt = 0;
+    int n_qr = 0, n_qc = 0;
+    int qr_id[MAX_N], qc_id[MAX_N];
+    for (int i = 0; i < n; ++i) {
+        if (rows[i] != 0) ++rw_cnt;
+        if (rows[i] != 1) ++rb_cnt;
+        if (cols[i] != 0) ++cw_cnt;
+        if (cols[i] != 1) ++cb_cnt;
+        qr_id[i] = (rows[i] == 2) ? n_qr++ : -1;
+        qc_id[i] = (cols[i] == 2) ? n_qc++ : -1;
+    }
+    const int nw = rw_cnt * cw_cnt;
+    const int nb = rb_cnt * cb_cnt;
+    res.nw = nw;
+    res.nb = nb;
 
+    if (p > INF_CAP_LIMIT / (std::max(nw, target) + 2) ||
+        q > INF_CAP_LIMIT / (std::max(nb, target) + 2)) {
+        res.status = -3;
+        return true;
+    }
+    const int64_t total = p * (int64_t)nw + q * (int64_t)nb;
+    const int64_t target_w = (int64_t)target * (p + q);
+    if (total + 1 >= INF_CAP_LIMIT) {
+        res.status = -3;
+        return true;
+    }
+    if (total < target_w) {
+        res.score = total;
+        res.slack = total - target_w;
+        res.status = 1;
+        return true;
+    }
+
+    FlowNet& net = wk.net;
+
+    if (n_qr == 0 && n_qc == 0) {
+        // Pure fixed board: two completely independent parity-split bipartite networks (<= 2n vertices each, ZERO cell vertices!).
+        uint64_t w_col_par[2] = {0ULL, 0ULL};
+        uint64_t b_col_par[2] = {0ULL, 0ULL};
+        for (int x = 0; x < n; ++x) {
+            if (cols[x] == 1) w_col_par[x & 1] |= (1ULL << x);
+            else b_col_par[x & 1] |= (1ULL << x);
+        }
+
+        int64_t score_tot = 0;
+        int wc = 0, bc = 0;
+        uint64_t wr = 0, br = 0, wcol = 0, bcol = 0;
+
+        for (int par = 0; par < 2; ++par) {
+            const int n_diag_nodes = 2 * n;
+            const int src = n_diag_nodes;
+            const int snk = src + 1;
+            wk.field.assign(n_diag_nodes, 0);
+            int64_t* fld = wk.field.data();
+            int64_t base_p = 0;
+            const int est_e = (nw + nb) / 2 + n_diag_nodes + 8;
+            net.init(snk + 1, src, snk, est_e);
+
+            for (int y = 0; y < n; ++y) {
+                const int xp = (y ^ par) & 1;
+                if (rows[y] == 1) {
+                    uint64_t m = w_col_par[xp];
+                    while (m) {
+                        const int x = __builtin_ctzll(m);
+                        m &= (m - 1ULL);
+                        const int su = (x + y) >> 1;
+                        const int dv = n + ((x - y + n - 1) >> 1);
+                        fld[su] += p;
+                        net.add_edge(su, dv, p);
+                    }
+                } else {
+                    uint64_t m = b_col_par[xp];
+                    while (m) {
+                        const int x = __builtin_ctzll(m);
+                        m &= (m - 1ULL);
+                        const int su = (x + y) >> 1;
+                        const int dv = n + ((x - y + n - 1) >> 1);
+                        base_p += q;
+                        fld[dv] -= q;
+                        net.add_edge(su, dv, q);
+                    }
+                }
+            }
+            for (int t = 0; t < n_diag_nodes; ++t) {
+                if (fld[t] > 0) {
+                    base_p += fld[t];
+                    net.add_edge(src, t, fld[t]);
+                } else if (fld[t] < 0) {
+                    net.add_edge(t, snk, -fld[t]);
+                }
+            }
+
+            const int64_t flow_p = net.max_flow();
+            if (!net.verify_feasible_flow(flow_p)) {
+                res.status = -4;
+                return true;
+            }
+            score_tot += (base_p - flow_p);
+
+            if (want_cut_diagnostics) {
+                const int* lv = net.level.data();
+                for (int y = 0; y < n; ++y) {
+                    const int xp = (y ^ par) & 1;
+                    if (rows[y] == 1) {
+                        uint64_t m = w_col_par[xp];
+                        while (m) {
+                            const int x = __builtin_ctzll(m);
+                            m &= (m - 1ULL);
+                            const int su = (x + y) >> 1;
+                            const int dv = n + ((x - y + n - 1) >> 1);
+                            if (lv[su] >= 0 && lv[dv] >= 0) {
+                                ++wc;
+                                wcol |= (1ULL << x);
+                                wr   |= (1ULL << y);
+                            }
+                        }
+                    } else {
+                        uint64_t m = b_col_par[xp];
+                        while (m) {
+                            const int x = __builtin_ctzll(m);
+                            m &= (m - 1ULL);
+                            const int su = (x + y) >> 1;
+                            const int dv = n + ((x - y + n - 1) >> 1);
+                            if (lv[su] < 0 && lv[dv] < 0) {
+                                ++bc;
+                                bcol |= (1ULL << x);
+                                br   |= (1ULL << y);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        res.score = score_tot;
+        res.slack = score_tot - target_w;
+        if (res.slack < 0) {
+            res.status = 1;
+            return true;
+        }
+        if (want_cut_diagnostics) {
+            res.w_in_cut = wc;
+            res.b_in_cut = bc;
+            res.w_rows_used = wr;
+            res.b_rows_used = br;
+            res.w_cols_used = wcol;
+            res.b_cols_used = bcol;
+        }
+        if (!allow_resgrp) {
+            res.status = 0;
+            return true;
+        }
+        return false;
+    }
+
+    // Hybrid network with '?' lines:
+    // Fixed cells (rows[y]!=2 && cols[x]!=2) become direct s->d edges (ZERO cell vertices!).
+    // Only cells touching a '?' row or '?' col create cell vertices.
+    wk.W_qcells.clear();
+    wk.B_qcells.clear();
+    for (int y = 0; y < n; ++y) {
+        const uint8_t ry = rows[y];
+        for (int x = 0; x < n; ++x) {
+            const uint8_t cx = cols[x];
+            if (ry == 2 || cx == 2) {
+                if (ry != 0 && cx != 0) wk.W_qcells.emplace_back(x, y);
+                if (ry != 1 && cx != 1) wk.B_qcells.emplace_back(x, y);
+            }
+        }
+    }
+    const int nwq = (int)wk.W_qcells.size();
+    const int nbq = (int)wk.B_qcells.size();
+    const int nd = 2 * n - 1;
+    const int s_off = nwq + nbq;
+    const int d_off = s_off + nd;
+    const int qr_off = d_off + nd;
+    const int qc_off = qr_off + n_qr;
+    const int src = qc_off + n_qc;
+    const int snk = src + 1;
+    const int n_nodes = snk + 1;
+    const int64_t bigM = total + 1;
+
+    wk.field.assign(2 * nd, 0);
+    int64_t base = p * (int64_t)nwq + q * (int64_t)nbq;
+    const int est_edges = (nwq + nbq) * 5 + (nw + nb - nwq - nbq) + 2 * nd + 16;
+    net.init(n_nodes, src, snk, est_edges);
+
+    for (int i = 0; i < nwq; ++i) {
+        net.add_edge(src, i, p);
+        const int x = wk.W_qcells[i].first;
+        const int y = wk.W_qcells[i].second;
+        net.add_edge(i, s_off + (x + y), bigM);
+        net.add_edge(i, d_off + (x - y + n - 1), bigM);
+        if (qr_id[y] >= 0) net.add_edge(i, qr_off + qr_id[y], bigM);
+        if (qc_id[x] >= 0) net.add_edge(i, qc_off + qc_id[x], bigM);
+    }
+    for (int j = 0; j < nbq; ++j) {
+        const int u = nwq + j;
+        net.add_edge(u, snk, q);
+        const int x = wk.B_qcells[j].first;
+        const int y = wk.B_qcells[j].second;
+        net.add_edge(s_off + (x + y), u, bigM);
+        net.add_edge(d_off + (x - y + n - 1), u, bigM);
+        if (qr_id[y] >= 0) net.add_edge(qr_off + qr_id[y], u, bigM);
+        if (qc_id[x] >= 0) net.add_edge(qc_off + qc_id[x], u, bigM);
+    }
+
+    // Fixed cells -> direct s->d edges + diagonal terminal field:
+    for (int y = 0; y < n; ++y) {
+        const uint8_t ry = rows[y];
+        if (ry == 2) continue;
+        for (int x = 0; x < n; ++x) {
+            const uint8_t cx = cols[x];
+            if (cx == 2) continue;
+            const int s = x + y;
+            const int d = x - y + n - 1;
+            if (ry == 1 && cx == 1) {
+                wk.field[s] += p;
+                net.add_edge(s_off + s, d_off + d, p);
+            } else if (ry == 0 && cx == 0) {
+                base += q;
+                wk.field[nd + d] -= q;
+                net.add_edge(s_off + s, d_off + d, q);
+            }
+        }
+    }
+    for (int t = 0; t < 2 * nd; ++t) {
+        if (wk.field[t] > 0) {
+            base += wk.field[t];
+            net.add_edge(src, s_off + t, wk.field[t]);
+        } else if (wk.field[t] < 0) {
+            net.add_edge(s_off + t, snk, -wk.field[t]);
+        }
+    }
+
+    const int64_t flow_val = net.max_flow();
+    if (!net.verify_feasible_flow(flow_val)) {
+        res.status = -4;
+        return true;
+    }
+
+    res.score = base - flow_val;
+    res.slack = res.score - target_w;
+    if (res.slack < 0) {
+        res.status = 1;
+        return true;
+    }
+
+    if (want_cut_diagnostics) {
+        int wc = 0, bc = 0;
+        uint64_t wr = 0, br = 0, wcol = 0, bcol = 0;
+        for (int i = 0; i < nwq; ++i) {
+            if (net.level[i] >= 0) {
+                ++wc;
+                wcol |= (1ULL << wk.W_qcells[i].first);
+                wr   |= (1ULL << wk.W_qcells[i].second);
+            }
+        }
+        for (int j = 0; j < nbq; ++j) {
+            if (net.level[nwq + j] < 0) {
+                ++bc;
+                bcol |= (1ULL << wk.B_qcells[j].first);
+                br   |= (1ULL << wk.B_qcells[j].second);
+            }
+        }
+        for (int y = 0; y < n; ++y) {
+            const uint8_t ry = rows[y];
+            if (ry == 2) continue;
+            for (int x = 0; x < n; ++x) {
+                const uint8_t cx = cols[x];
+                if (cx == 2) continue;
+                const int sn = s_off + (x + y);
+                const int dn = d_off + (x - y + n - 1);
+                if (ry == 1 && cx == 1) {
+                    if (net.level[sn] >= 0 && net.level[dn] >= 0) {
+                        ++wc;
+                        wcol |= (1ULL << x);
+                        wr   |= (1ULL << y);
+                    }
+                } else if (ry == 0 && cx == 0) {
+                    if (net.level[sn] < 0 && net.level[dn] < 0) {
+                        ++bc;
+                        bcol |= (1ULL << x);
+                        br   |= (1ULL << y);
+                    }
+                }
+            }
+        }
+        res.w_in_cut = wc;
+        res.b_in_cut = bc;
+        res.w_rows_used = wr;
+        res.b_rows_used = br;
+        res.w_cols_used = wcol;
+        res.b_cols_used = bcol;
+    }
+
+    if (!allow_resgrp) {
+        res.status = 0;
+        return true;
+    }
+    return false;
+}
+
+// Reference full cell-vertex weighted-cut + Picard-Queyranne residual-group verifier.
+LeafResult eval_leaf_full_ref(
+    int n,
+    const uint8_t* rows,
+    const uint8_t* cols,
+    int64_t p,
+    int64_t q,
+    int target,
+    bool allow_resgrp,
+    int max_bt_nodes,
+    bool want_cut_diagnostics,
+    EvalWork& wk
+) {
     LeafResult res;
     if (n <= 0 || n > MAX_N || p < 1 || q < 1 || target < 1) {
         res.status = -1;
@@ -595,6 +922,40 @@ LeafResult eval_leaf_exact(
     return res;
 }
 
+// Fast dispatch wrapper: validates inputs, runs zero-cell-vertex parity/hybrid exact cut first,
+// and invokes full cell-vertex Picard-Queyranne residual-group verifier ONLY when slack >= 0 && allow_resgrp.
+LeafResult eval_leaf_exact(
+    int n,
+    const uint8_t* rows,
+    const uint8_t* cols,
+    int64_t p,
+    int64_t q,
+    int target,
+    bool allow_resgrp,
+    int max_bt_nodes = 200000,
+    bool want_cut_diagnostics = false,
+    EvalWork* work_ptr = nullptr
+) {
+    EvalWork local_work;
+    EvalWork& wk = work_ptr ? *work_ptr : local_work;
+
+    LeafResult res;
+    if (n <= 0 || n > MAX_N || p < 1 || q < 1 || target < 1) {
+        res.status = -1;
+        return res;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (rows[i] > 2 || cols[i] > 2) {
+            res.status = -2;
+            return res;
+        }
+    }
+    if (eval_leaf_fast_cut(n, rows, cols, p, q, target, allow_resgrp, want_cut_diagnostics, wk, res)) {
+        return res;
+    }
+    return eval_leaf_full_ref(n, rows, cols, p, q, target, true, max_bt_nodes, want_cut_diagnostics, wk);
+}
+
 struct AxisState {
     int n = 0;
     int k = 0;
@@ -730,7 +1091,7 @@ struct SolverCtx {
     std::vector<int32_t> out;
     EvalWork wk;
 
-    bool try_close_node(const AxisState& r_st, const AxisState& c_st, LeafResult& diag_out) {
+    bool try_close_node(const AxisState& r_st, const AxisState& c_st, LeafResult& diag_out, int& hint_p, int& hint_q) {
         int rw_cnt = 0, rb_cnt = 0, cw_cnt = 0, cb_cnt = 0;
         for (int i = 0; i < n; ++i) {
             if (r_st.word[i] != 0) ++rw_cnt;
@@ -759,10 +1120,16 @@ struct SolverCtx {
             return false;
         }
 
-        // Start at the exact monochromatic-balance ratio p0/q0 ≈ nb/nw (clamped to small ints <= 16),
-        // which hits the optimal slope on the very first Dinic call for both balanced (24,24) and skewed (20,20)!
+        // Reuse parent/sibling slope hint (hint_p, hint_q) if it lies strictly inside the feasible
+        // monochromatic window p*nw_est < T*(p+q) && q*nb_est < T*(p+q); otherwise use exact balance ratio!
         int p0 = 1, q0 = 1;
-        {
+        const bool hint_valid = (hint_p > 0 && hint_q > 0 &&
+            (int64_t)hint_p * nw_est < (int64_t)target * (hint_p + hint_q) &&
+            (int64_t)hint_q * nb_est < (int64_t)target * (hint_p + hint_q));
+        if (hint_valid) {
+            p0 = hint_p;
+            q0 = hint_q;
+        } else {
             int64_t mx = std::max(nw_est, nb_est);
             if (mx > 0) {
                 int a = std::max(1, (int)((nb_est * 15 + mx / 2) / mx));
@@ -775,6 +1142,7 @@ struct SolverCtx {
         LeafResult r1 = eval_leaf_exact(n, r_st.word.data(), c_st.word.data(), p0, q0, target, false, 200000, true, &wk);
         diag_out = r1;
         if (r1.status == 1) {
+            hint_p = p0; hint_q = q0;
             out.push_back(1); out.push_back(p0); out.push_back(q0);
             ++cut_leaves;
             return true;
@@ -822,6 +1190,7 @@ struct SolverCtx {
                     if (p == best_p && q == best_q) break;
                     LeafResult lr = eval_leaf_exact(n, r_st.word.data(), c_st.word.data(), p, q, target, false, 200000, true, &wk);
                     if (lr.status == 1) {
+                        hint_p = p; hint_q = q;
                         out.push_back(1); out.push_back(p); out.push_back(q);
                         ++cut_leaves;
                         return true;
@@ -866,6 +1235,7 @@ struct SolverCtx {
             if (p == best_p && q == best_q) break;
             LeafResult lr = eval_leaf_exact(n, r_st.word.data(), c_st.word.data(), p, q, target, false, 200000, true, &wk);
             if (lr.status == 1) {
+                hint_p = p; hint_q = q;
                 out.push_back(1); out.push_back(p); out.push_back(q);
                 ++cut_leaves;
                 return true;
@@ -887,6 +1257,7 @@ struct SolverCtx {
         }
 
         // If tight (best_rel <= 2.5), try Picard-Queyranne residual groups at exact best (p, q)!
+        hint_p = best_p; hint_q = best_q;
         if (best_rel <= 2.5) {
             LeafResult rpq = eval_leaf_exact(n, r_st.word.data(), c_st.word.data(), best_p, best_q, target, true, 50000, false, &wk);
             if (rpq.status == 2 || rpq.status == 1) {
@@ -971,14 +1342,14 @@ struct SolverCtx {
         return out_axis != -1;
     }
 
-    bool solve_rec(const AxisState& r_st, const AxisState& c_st) {
+    bool solve_rec(const AxisState& r_st, const AxisState& c_st, int hint_p = 0, int hint_q = 0) {
         if (aborted) return false;
         if (++nodes_used > max_nodes) {
             aborted = true;
             return false;
         }
         LeafResult diag;
-        if (try_close_node(r_st, c_st, diag)) {
+        if (try_close_node(r_st, c_st, diag, hint_p, hint_q)) {
             return true;
         }
         int axis = -1, idx = -1;
@@ -1013,23 +1384,23 @@ struct SolverCtx {
 
         if (axis == 0) {
             AxisState r0 = r_st;
-            if (!r0.assign_and_propagate(idx, 0) || !solve_rec(r0, c_st)) {
+            if (!r0.assign_and_propagate(idx, 0) || !solve_rec(r0, c_st, hint_p, hint_q)) {
                 out.resize(save_pos);
                 return false;
             }
             AxisState r1 = r_st;
-            if (!r1.assign_and_propagate(idx, 1) || !solve_rec(r1, c_st)) {
+            if (!r1.assign_and_propagate(idx, 1) || !solve_rec(r1, c_st, hint_p, hint_q)) {
                 out.resize(save_pos);
                 return false;
             }
         } else {
             AxisState c0 = c_st;
-            if (!c0.assign_and_propagate(idx, 0) || !solve_rec(r_st, c0)) {
+            if (!c0.assign_and_propagate(idx, 0) || !solve_rec(r_st, c0, hint_p, hint_q)) {
                 out.resize(save_pos);
                 return false;
             }
             AxisState c1 = c_st;
-            if (!c1.assign_and_propagate(idx, 1) || !solve_rec(r_st, c1)) {
+            if (!c1.assign_and_propagate(idx, 1) || !solve_rec(r_st, c1, hint_p, hint_q)) {
                 out.resize(save_pos);
                 return false;
             }
@@ -1053,7 +1424,8 @@ int exact_check_leaf(
     int64_t* out_score,
     int64_t* out_slack
 ) {
-    LeafResult lr = eval_leaf_exact(n, rows, cols, p, q, target, allow_resgrp != 0);
+    thread_local EvalWork tl_wk;
+    LeafResult lr = eval_leaf_exact(n, rows, cols, p, q, target, allow_resgrp != 0, 200000, false, &tl_wk);
     if (out_score) *out_score = lr.score;
     if (out_slack) *out_slack = lr.slack;
     return lr.status;
@@ -1168,6 +1540,41 @@ int exact_self_test() {
         if (exact_verify_tree(5, 2, 1, H1, u1, 1, H1, u1, fake_cut, 3, nullptr) == 0) return -13;
         int32_t trailing[4] = {1, 1, 1, 99};
         if (exact_verify_tree(5, 5, 1, H1, u1, 1, H1, u1, trailing, 4, nullptr) == 0) return -14;
+    }
+    // 5. Cross-verify accelerated parity/hybrid exact cut bit-for-bit against full cell-vertex reference:
+    {
+        EvalWork wk1, wk2;
+        uint64_t rng = 0x9e3779b97f4a7c15ULL;
+        auto next_u = [&]() -> uint64_t {
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            return rng * 2685821657736338717ULL;
+        };
+        const int test_ns[4] = {8, 13, 20, 29};
+        for (int ni = 0; ni < 4; ++ni) {
+            const int tn = test_ns[ni];
+            const int tgt = (7 * tn * tn) / 48 + 1;
+            uint8_t rw[MAX_N], cl[MAX_N];
+            for (int trial = 0; trial < 16; ++trial) {
+                const bool allow_q = (trial >= 8);
+                for (int i = 0; i < tn; ++i) {
+                    uint64_t v1 = next_u() % 10, v2 = next_u() % 10;
+                    rw[i] = allow_q ? (v1 < 4 ? 0 : (v1 < 8 ? 1 : 2)) : (uint8_t)(v1 & 1);
+                    cl[i] = allow_q ? (v2 < 4 ? 0 : (v2 < 8 ? 1 : 2)) : (uint8_t)(v2 & 1);
+                }
+                const int64_t pw = (int64_t)(1 + (next_u() % 13));
+                const int64_t qw = (int64_t)(1 + (next_u() % 13));
+                LeafResult r_fast = eval_leaf_exact(tn, rw, cl, pw, qw, tgt, false, 200000, true, &wk1);
+                LeafResult r_ref  = eval_leaf_full_ref(tn, rw, cl, pw, qw, tgt, false, 200000, true, wk2);
+                if (r_fast.status != r_ref.status || r_fast.score != r_ref.score || r_fast.slack != r_ref.slack) {
+                    return -15;
+                }
+                if (r_fast.status == 0) {
+                    // Check legal cut witness value matches score exactly:
+                    int64_t cut_obj = pw * (int64_t)r_fast.w_in_cut + qw * (int64_t)r_fast.b_in_cut;
+                    if (cut_obj != r_fast.score) return -16;
+                }
+            }
+        }
     }
     return 0;
 }
